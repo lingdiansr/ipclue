@@ -1,0 +1,22 @@
+[Unit]
+Description=ipclue GeoClue2 IP location service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ipclue --config /etc/ipclue/config.toml --bus system
+User=ipclue
+Group=ipclue
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=64M
+CPUQuota=10%
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadOnlyPaths=/etc/ipclue
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

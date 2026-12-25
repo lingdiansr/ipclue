@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.freedesktop.GeoClue2
+Exec=/usr/bin/ipclue --config /etc/ipclue/config.toml --bus system
+User=ipclue
+SystemdService=ipclue.service

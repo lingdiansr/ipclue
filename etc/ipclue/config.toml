@@ -1,0 +1,55 @@
+# Example ipclue configuration. Install to /etc/ipclue/config.toml.
+
+[service]
+allowed_desktop_ids = ["dms"]
+allow_all_desktop_ids = false
+default_accuracy = 25000
+max_stale_secs = 3600
+refetch_interval_secs = 600
+
+[ip]
+source = "local"
+preferred_family = "ipv6"
+allow_private = false
+ignored_interfaces = ["lo", "tailscale*", "tun*", "docker*", "veth*"]
+
+[ip.egress]
+timeout_ms = 3000
+cache_ttl_secs = 3600
+endpoints_v4 = ["https://api.ipify.org"]
+endpoints_v6 = ["https://api6.ipify.org"]
+
+[secrets]
+gmaps = "REPLACE_WITH_GOOGLE_API_KEY"
+
+[[providers]]
+name = "ipinfo"
+url = "https://ipinfo.io/{ip}/json"
+method = "GET"
+family = "ipv6"
+timeout_ms = 5000
+cache_ttl = 600
+parser = "jq"
+filter = '''
+  .loc | split(",") | {
+    lat: .[0] | tonumber,
+    lng: .[1] | tonumber,
+    accuracy: 5000
+  }
+'''
+
+[[providers]]
+name = "beacondb"
+profile = "ichnaea"
+url = "https://api.beacondb.net/v1/geolocate"
+timeout_ms = 5000
+cache_ttl = 600
+priority = 1
+
+[[providers]]
+name = "gmaps"
+profile = "gmaps"
+url = "https://www.googleapis.com/geolocation/v1/geolocate?key={gmaps}"
+timeout_ms = 5000
+cache_ttl = 600
+priority = 2
