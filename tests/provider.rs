@@ -3,7 +3,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{RawResponse, start_mock, start_mock_headers};
+use common::{RawResponse, start_mock, start_mock_headers, start_mock_on};
 use ipclue::config::Config;
 use ipclue::provider::ProviderEngine;
 use tokio::net::TcpListener;
@@ -363,7 +363,8 @@ async fn skips_mismatched_egress_endpoint_and_uses_next() {
         [[providers]]
         name = "egress-provider"
         profile = "ichnaea"
-        family = "ipv4"
+        egress_ip_family = "ipv4"
+        geolocation_family = "ipv4"
         url = "http://127.0.0.1:{port}/loc?ip={{ip}}"
         timeout_ms = 2000
         "#
@@ -377,6 +378,68 @@ async fn skips_mismatched_egress_endpoint_and_uses_next() {
     assert_eq!(recorded.len(), 2);
     assert!(recorded.iter().any(|req| req.path == "/"));
     assert!(recorded.iter().any(|req| req.path == "/loc?ip=8.8.8.8"));
+}
+
+#[tokio::test]
+async fn split_families_route_lookup_and_geolocation_independently() {
+    let egress = start_mock_on("[::1]:0", |_req| RawResponse {
+        status: 200,
+        headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+        body: "2001:4860:4860::8888".to_string(),
+        delay: None,
+    })
+    .await;
+    let geolocation = start_mock(|_req| {
+        (
+            200,
+            r#"{"location":{"lat":23.4567,"lng":89.0123},"accuracy":5000}"#.to_string(),
+            None,
+        )
+    })
+    .await;
+    let egress_port = egress.port;
+    let geo_port = geolocation.port;
+    let toml = format!(
+        r#"
+        [service]
+        allow_all_desktop_ids = true
+        [ip]
+        source = "egress"
+        egress_ip_family = "ipv6"
+        geolocation_family = "ipv4"
+        ignored_interfaces = ["*"]
+        [ip.egress]
+        timeout_ms = 2000
+        endpoints_v4 = []
+        endpoints_v6 = ["http://[::1]:{egress_port}/"]
+        [[providers]]
+        name = "split"
+        profile = "ichnaea"
+        url = "http://127.0.0.1:{geo_port}/loc"
+        method = "POST"
+        body = '{{"ip":"{{ip}}"}}'
+        egress_ip_family = "ipv6"
+        geolocation_family = "ipv4"
+        source = "egress"
+        timeout_ms = 2000
+        "#
+    );
+    let engine = ProviderEngine::new(Config::from_toml_str(&toml).unwrap());
+    let outcome = engine.fetch().await.unwrap();
+    assert_eq!(outcome.location.latitude, 23.4567);
+    assert_eq!(outcome.location.longitude, 89.0123);
+    assert_eq!(egress.requests.lock().unwrap().len(), 1);
+    let geo_requests = geolocation.requests.lock().unwrap().clone();
+    assert_eq!(geo_requests.len(), 1);
+    assert_eq!(geo_requests[0].body, r#"{"ip":"2001:4860:4860::8888"}"#);
+
+    let bad_toml = toml.replace(
+        "geolocation_family = \"ipv4\"",
+        "geolocation_family = \"ipv6\"",
+    );
+    let engine = ProviderEngine::new(Config::from_toml_str(&bad_toml).unwrap());
+    let err = engine.fetch().await.unwrap_err();
+    assert_eq!(err.kind(), "HTTP_ERROR");
 }
 
 #[tokio::test]
@@ -428,7 +491,8 @@ async fn redacts_egress_endpoint_credentials_in_errors() {
         [[providers]]
         name = "egress-provider"
         profile = "ichnaea"
-        family = "ipv4"
+        egress_ip_family = "ipv4"
+        geolocation_family = "ipv4"
         url = "http://127.0.0.1:{port}/?ip={{ip}}"
         timeout_ms = 2000
         "#

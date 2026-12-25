@@ -104,8 +104,9 @@ authorize_timeout_secs = 60           # > 0；约束 AuthorizeApp 调用等待�
 
 ```toml
 [ip]
-source = "egress"         # egress（默认）| connection
-preferred_family = "ipv6" # ipv4 | ipv6 | auto
+source = "egress"                   # egress（获取出口 IP 地址，默认）| connection
+egress_ip_family = "ipv6"           # 获取出口 IP 地址协议族：auto | ipv4 | ipv6
+geolocation_family = "ipv4"         # 获取 IP 地理位置协议族（HTTP/DNS）：auto | ipv4 | ipv6
 allow_private = false
 ignored_interfaces = ["lo", "tailscale*", "tun*", "docker*", "veth*"]
 
@@ -116,10 +117,11 @@ endpoints_v4 = ["https://api.ipify.org"]
 endpoints_v6 = ["https://api6.ipify.org"]
 ```
 
-`source` 决定 provider 的 `{ip}` 如何解析：
+`source` 决定 provider 的 `{ip}` 如何解析；两个协议族字段分别控制不同步骤：
 
-- `egress`（默认）：解析 `{ip}` 时优先按 provider `family`/`preferred_family` 与 `ignored_interfaces` 从本机接口选择符合条件的公网地址（私网、CGNAT、ULA、link-local、loopback、多播及文档/特殊保留段均排除；`allow_private` 不影响本机公网快捷路径）；找到即直接使用，不访问 egress endpoint、不写探测缓存。找不到时再按 `family` 请求对应 endpoint（IPv4 endpoint 必须只能经 IPv4，IPv6 endpoint 必须只能经 IPv6；`auto` 先 IPv4 后 IPv6），从响应文本或 JSON 中解析 IP，按 `allow_private` 校验后缓存 `cache_ttl` 秒；端点顺序尝试与失败回退、single-flight 保持现有行为。探测失败按 provider 失败处理，不返回除 `IP_SOURCE_UNAVAILABLE` 外的任意内容。
-- `connection`：不解析 `{ip}`；请求 URL 中不得出现 `{ip}`，定位结果由目标 API 根据连接源地址推断。`family` 仍用于控制出站协议族。
+- `egress`（默认，**获取出口 IP 地址**）：解析 `{ip}` 时优先按 provider `egress_ip_family`（默认继承 `[ip].egress_ip_family`）与 `ignored_interfaces` 从本机接口选择符合条件的公网地址（私网、CGNAT、ULA、link-local、loopback、多播及文档/特殊保留段均排除；`allow_private` 不影响本机公网快捷路径）；找到即直接使用，不访问 egress endpoint、不写探测缓存。找不到时再按 `egress_ip_family` 请求对应 endpoint（IPv4 endpoint 必须只能经 IPv4，IPv6 endpoint 必须只能经 IPv6；`auto` 先 IPv4 后 IPv6），从响应文本或 JSON 中解析 IP，按 `allow_private` 校验后缓存 `cache_ttl` 秒；端点顺序尝试与失败回退、single-flight 保持现有行为。探测失败按 provider 失败处理，不返回除 `IP_SOURCE_UNAVAILABLE` 外的任意内容。
+- `connection`：不解析 `{ip}`；请求 URL 中不得出现 `{ip}`，定位结果由目标 API 根据连接源地址推断。
+- **获取 IP 地理位置**：无论 `egress` 或 `connection`，provider 的 HTTP 请求/DNS 解析与 URL 字面量协议族检查始终使用 provider `geolocation_family`（默认继承 `[ip].geolocation_family`），不借用 `egress_ip_family`。因此可用 `egress_ip_family="ipv6"` 获取 IPv6 出口地址，同时用 `geolocation_family="ipv4"` 通过 IPv4 访问只有 A 记录的定位 API。
 
 ### 3.3 Provider 定义
 
@@ -131,7 +133,8 @@ url = "https://ipinfo.io/{ip}/json"   # 支持 {ip} 与 [secrets] 引用
 method = "GET"                        # GET | POST
 headers = { "Accept" = "application/json" }
 body = ""                             # POST body 模板，支持 {ip} 与 secrets
-family = "ipv6"                       # auto | ipv4 | ipv6；覆盖 [ip].preferred_family
+egress_ip_family = "ipv6"             # auto | ipv4 | ipv6；获取出口 IP 地址协议族，覆盖 [ip].egress_ip_family
+geolocation_family = "ipv4"           # auto | ipv4 | ipv6；获取 IP 地理位置协议族，覆盖 [ip].geolocation_family
 source = "egress"                     # 覆盖 [ip].source（egress | connection）；connection 时 URL 不得含 {ip}
 timeout_ms = 5000
 max_body_bytes = 262144
@@ -208,13 +211,13 @@ struct LatLng {
 gmaps = "…"
 ```
 
-`{gmaps}` 可用于 `url`、headers 和 `body` 的模板插值；日志、错误和 `jq` 子进程环境中不得出现 secret 值（provider 连接错误的 URL query/userinfo 与 egress 端点 query/fragment/userinfo 会脱敏）。模板变量仅允许 `{ip}`、`{family}` 和 `[secrets]` 中声明的名称；未知变量启动时报错。secret 值不能为空且不得包含 CR/LF/NUL；URL 插值必须做 URL 组件编码，JSON body 插值必须做 JSON 字符串转义，headers 按原值使用（控制字符限制见前）。
+`{gmaps}` 可用于 `url`、headers 和 `body` 的模板插值；日志、错误和 `jq` 子进程环境中不得出现 secret 值（provider 连接错误的 URL query/userinfo 与 egress 端点 query/fragment/userinfo 会脱敏）。模板变量仅允许 `{ip}`、`{egress_ip_family}`、`{geolocation_family}` 和 `[secrets]` 中声明的名称；未知变量启动时报错（旧 `{family}` 也不再接受）。secret 值不能为空且不得包含 CR/LF/NUL；URL 插值必须做 URL 组件编码，JSON body 插值必须做 JSON 字符串转义，headers 按原值使用（控制字符限制见前）。
 
 ## 4. 刷新与缓存算法
 
 1. `Start()` 后，客户端进入 active 集合；首次立即刷新，后续间隔取 `max(service.refetch_interval_secs, min(provider.cache_ttl_secs), client.TimeThreshold)`（最小 provider TTL 的下界与 `refetch_interval_secs` 之间取上界）。
 2. 服务按 `priority` 升序尝试 provider：
-   - 命中缓存（key = provider name + 解析后的 `{ip}` 或 `connection` + `family`）且未过期则直接使用。
+   - 命中缓存（key = provider name + 解析后的 `{ip}` 或 `connection` + `egress_ip_family` + `geolocation_family`）且未过期则直接使用。
    - 否则发起 HTTP 请求；超时、非 2xx、响应超限、解析失败、校验失败都记录为 provider 失败（不泄露 secret）；负缓存命中时保留原始错误分类。
    - 一个 provider 失败后尝试下一个；全部失败时若有未超过 `max_stale_secs` 的上一成功结果，返回 `fresh=false` 的 stale 结果：客户端已有当前 Location 时不重建对象、不重复发送 `LocationUpdated`，仅尚无 Location 时发布一次旧结果。stale 或无结果时下一轮间隔取 `retry_interval()`：所有 provider 中非零 `negative_cache_ttl_secs` 的最小值，否则回退 `refetch_interval_secs`（至少 1 秒）；没有结果则不发送 `LocationUpdated`，客户端仍保持 active 等待。
 3. 同一 key 的并发刷新合并为 single-flight，只发一个 HTTP 请求。
@@ -230,11 +233,11 @@ gmaps = "…"
 
 ## 5. 出站协议族控制
 
-`family = ipv4`、`family = ipv6` 必须真正限制连接协议族，而不是仅影响 DNS 顺序。实现方式可采用自定义 resolver（过滤对应地址族）或在解析后直接连接选定地址；同时可用本地地址绑定辅助，但不得依赖 `gai.conf` 或系统全局设置。
+`egress_ip_family` 与 `geolocation_family` 的取值范围都是 `auto | ipv4 | ipv6`，且分别限制各自的网络行为，而不是仅影响 DNS 顺序：
 
-- `auto`：普通双栈连接。
-- 指定协议族但目标域名/接口无该族地址时，记为 provider 失败并回退下一个 provider。
-- `egress` 探测同样使用对应 family endpoint，不能先走 IPv4 探测却声称得到 IPv6 出口。
+- `egress_ip_family`（**获取出口 IP 地址**）：控制本机公网接口筛选与 egress endpoint 探测的协议族；`ipv4`/`ipv6` 时只能使用该族地址/endpoint，`auto` 先 IPv4 后 IPv6。指定协议族但不可用时继续下一族或按 provider 失败处理；egress endpoint 的 HTTP 探测也只能用该族。实现使用自定义 resolver（过滤对应地址族）或选定地址直连，不依赖 `gai.conf` 或系统全局设置。
+- `geolocation_family`（**获取 IP 地理位置**）：控制访问定位 API 的 HTTP 连接、DNS resolver 与 URL 字面量协议族检查；`connection` 来源的源地址协议族也由它决定。指定 `ipv4`/`ipv6` 时，目标域名没有该族地址即记为 provider 失败并回退下一个 provider，不得回退到另一协议族。
+- provider 可分别覆盖 `egress_ip_family` 与 `geolocation_family`；例如 test-host 上 `source = "egress"`、`egress_ip_family = "ipv6"`、`geolocation_family = "ipv4"`：先用本机 IPv6 得到 `2001:4860:...` 填入 `{ip}`，再用 IPv4 访问无 AAAA 的 `ipinfo.io` 获取坐标。
 
 ## 6. jq 执行安全性
 
@@ -313,7 +316,7 @@ WantedBy=multi-user.target
 - 原生 `ichnaea`/`gmaps` 解析器：标准响应、缺少 `accuracy`、额外字段、错误对象（`{"error":{...}}`）、缺失 `location`、非数字/越界/空响应；确认不会启动 jq 子进程。
 - `jq` 解析器（外部 `jq`）：ipinfo `loc` split/tonumber、vore 字符串坐标、gmaps/ipwho.is 样例；缺字段、非数字、越界、空响应、非 JSON、尾部拼接多 JSON、超深 JSON、多输出/非对象输出。
 - profile 覆盖：`ichnaea`/`gmaps` 默认 `POST`、body、`Content-Type`；显式字段覆盖默认值；profile/parser 冲突拒绝。
-- IP 选择：本机公网快捷路径（私网、CGNAT、ULA、loopback、特殊保留地址与 ignored pattern 排除，协议族不跨族回退）；协议族优先与回退；egress 探测 IPv4/IPv6 endpoint 强制族。
+- IP 选择与协议族拆分：本机公网快捷路径（私网、CGNAT、ULA、loopback、特殊保留地址与 ignored pattern 排除，协议族不跨族回退）；“获取出口 IP 地址”（`egress_ip_family`）与“获取 IP 地理位置”（`geolocation_family`）独立配置/继承/覆盖及 IPv6 出口 + IPv4 HTTP 的组合；egress 探测 IPv4/IPv6 endpoint 强制族。
 - 缓存：TTL、负缓存、provider 回退、single-flight、stale 上限。
 - 校验与错误分类：每个错误分支有确定结果。
 
@@ -341,8 +344,8 @@ WantedBy=multi-user.target
 
 1. 停用原 `geoclue.service`，启动 `ipclue.service`。
 2. 配置 provider：
-   - `ipinfo`，`source = "egress"`（或 `"connection"`），`family = "ipv6"`；
-   - 解析 `.loc` 得到示例城市大学坐标。
+   - `ipinfo`，`source = "egress"`（或 `"connection"`），`egress_ip_family = "ipv6"`、`geolocation_family = "ipv4"`（因为 `ipinfo.io` 没有 AAAA）；
+   - 解析 `.loc` 得到示例城市坐标 `23.4567,89.0123`。
 3. 用原版 DMS 验证 `location.getState` 返回正确经纬度，日志无 QML/服务错误。
 4. 用 IPv4/IPv6 切换、清空/无效响应和不可达 provider 验证回退与缓存行为。
 

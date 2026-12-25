@@ -18,7 +18,7 @@
   - Rust 原生支持 Ichnaea URL（GeoClue2 的 `[ip] url` 响应格式）和 Google gmaps 响应格式，无需再写 jq；
   - 其他任意 JSON API 通过 `parser = "jq"` 表达式解析（使用外部 `jq ≥ 1.8.2`）；不维护额外的 JSON/正则解析器；
   - 支持 provider 优先级回退、缓存和负缓存。
-- 明确区分“要查询的 IP”与“请求 API 的出口”：支持 IPv4/IPv6 协议族选择、公网出口（默认：本机公网地址优先，否则探测 egress endpoint）和连接源两类来源。
+- 明确区分两个协议族：**获取出口 IP 地址**（`egress_ip_family`，解析 `{ip}` / egress 探测）与 **获取 IP 地理位置**（`geolocation_family`，访问定位 API 的 HTTP/DNS 连接）；两者可独立配置。
 - 安全默认：配置由 root 管理；`jq` 表达式不作为可信代码在核心服务进程中运行；所有响应都做长度、时长和数值校验。
 - 不依赖 GeoClue 内部改动，不修改 GeoClue 源码。
 
@@ -93,15 +93,17 @@ allowed_ids = ["geoclue-demo-agent"]  # 允许通过 AddAgent 注册的 agent id
 authorize_timeout_secs = 60
 
 [ip]
-source = "egress"           # egress（默认）| connection
-preferred_family = "ipv6"   # ipv4 | ipv6 | auto
+source = "egress"           # egress（获取出口 IP 地址，默认）| connection
+egress_ip_family = "ipv6"   # 获取出口 IP 地址协议族：auto | ipv4 | ipv6
+geolocation_family = "ipv4" # 获取 IP 地理位置协议族（HTTP/DNS）：auto | ipv4 | ipv6
 allow_private = false
 
 [[providers]]
 name = "ipinfo"
 url = "https://ipinfo.io/{ip}/json"
 method = "GET"
-family = "ipv6"
+egress_ip_family = "ipv6"
+geolocation_family = "ipv4"
 timeout_ms = 5000
 cache_ttl = 600
 parser = "jq"
@@ -118,7 +120,7 @@ name = "ipinfo-connection"
 url = "https://ipinfo.io/json"
 method = "GET"
 source = "connection"
-family = "ipv6"
+geolocation_family = "ipv4"
 timeout_ms = 5000
 cache_ttl = 600
 parser = "jq"
@@ -189,7 +191,7 @@ ipclue/
 │   ├── main.rs            # CLI 入口、validate-only、systemd 信号
 │   ├── lib.rs
 │   ├── config.rs          # TOML 配置、profile、模板校验、订阅优先级
-│   ├── template.rs        # {ip}/{family}/secrets 模板
+│   ├── template.rs        # {ip}/{egress_ip_family}/{geolocation_family}/secrets 模板
 │   ├── ip_source.rs       # egress 本机公网地址选择与接口过滤
 │   ├── net.rs             # 强制协议族的 HTTP client/DNS resolver
 │   ├── types.rs / error.rs

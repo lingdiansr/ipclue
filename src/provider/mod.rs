@@ -137,15 +137,16 @@ impl ProviderEngine {
         let secret_names: HashSet<String> = self.config.secrets.keys().cloned().collect();
         let uses_ip = provider_uses_ip(provider, &secret_names)?;
         let resolved_ip = if uses_ip {
-            Some(self.resolve_provider_ip(provider).await?)
+            Some(self.fetch_egress_ip(provider).await?)
         } else {
             None
         };
         let key = format!(
-            "{}|{}|{}",
+            "{}|{}|{}|{}",
             provider.name,
             resolved_ip.as_deref().unwrap_or("-"),
-            provider.family.as_str()
+            provider.egress_ip_family.as_str(),
+            provider.geolocation_family.as_str()
         );
 
         if let Some(cached) = self.cache_get(&key) {
@@ -166,7 +167,9 @@ impl ProviderEngine {
             return Err(err);
         }
 
-        let result = self.http_fetch(provider, resolved_ip.as_deref()).await;
+        let result = self
+            .fetch_ip_geolocation(provider, resolved_ip.as_deref())
+            .await;
         match result {
             Ok(location) => {
                 self.cache_put(&key, location.clone(), provider.cache_ttl_secs);
@@ -182,14 +185,21 @@ impl ProviderEngine {
         }
     }
 
-    async fn http_fetch(
+    async fn fetch_ip_geolocation(
         &self,
         provider: &ProviderConfig,
         resolved_ip: Option<&str>,
     ) -> Result<ParsedLocation> {
         let secret_names: HashSet<String> = self.config.secrets.keys().cloned().collect();
         let mut vars: HashMap<String, String> = HashMap::new();
-        vars.insert("family".to_string(), provider.family.as_str().to_string());
+        vars.insert(
+            "egress_ip_family".to_string(),
+            provider.egress_ip_family.as_str().to_string(),
+        );
+        vars.insert(
+            "geolocation_family".to_string(),
+            provider.geolocation_family.as_str().to_string(),
+        );
         if let Some(ip) = resolved_ip {
             vars.insert("ip".to_string(), ip.to_string());
         }
@@ -198,7 +208,7 @@ impl ProviderEngine {
         }
 
         let url = render_template(&provider.url, &vars, &secret_names, true)?;
-        check_url_family(&url, provider.family)?;
+        check_url_family(&url, provider.geolocation_family)?;
 
         let method = Method::from_bytes(provider.method.as_bytes())
             .map_err(|e| Error::Http(format!("invalid method {}: {e}", provider.method)))?;
@@ -241,7 +251,7 @@ impl ProviderEngine {
         }
     }
 
-    async fn resolve_provider_ip(&self, provider: &ProviderConfig) -> Result<String> {
+    async fn fetch_egress_ip(&self, provider: &ProviderConfig) -> Result<String> {
         let ip = match provider.source {
             IpSource::Connection => {
                 return Err(Error::Config(format!(
@@ -249,12 +259,15 @@ impl ProviderEngine {
                     provider.name
                 )));
             }
-            IpSource::Egress => self.resolve_egress(provider.family).await?,
+            IpSource::Egress => {
+                self.fetch_egress_ip_for_family(provider.egress_ip_family)
+                    .await?
+            }
         };
         Ok(ip.to_string())
     }
 
-    async fn resolve_egress(&self, family: Family) -> Result<IpAddr> {
+    async fn fetch_egress_ip_for_family(&self, family: Family) -> Result<IpAddr> {
         let families: Vec<Family> = match family {
             Family::Ipv4 => vec![Family::Ipv4],
             Family::Ipv6 => vec![Family::Ipv6],
@@ -262,7 +275,7 @@ impl ProviderEngine {
         };
         let mut last_error = None;
         for family in families {
-            match self.resolve_egress_family(family).await {
+            match self.fetch_egress_ip_family(family).await {
                 Ok(ip) => return Ok(ip),
                 Err(err) => last_error = Some(err),
             }
@@ -271,13 +284,13 @@ impl ProviderEngine {
             .unwrap_or_else(|| Error::IpSource("no egress endpoints configured".to_string())))
     }
 
-    async fn resolve_egress_family(&self, family: Family) -> Result<IpAddr> {
+    async fn fetch_egress_ip_family(&self, family: Family) -> Result<IpAddr> {
         let local_addresses = list_local_addresses().ok();
-        self.resolve_egress_family_with_local(family, local_addresses.as_deref())
+        self.fetch_egress_ip_family_with_local(family, local_addresses.as_deref())
             .await
     }
 
-    async fn resolve_egress_family_with_local(
+    async fn fetch_egress_ip_family_with_local(
         &self,
         family: Family,
         local_addresses: Option<&[LocalAddress]>,
@@ -410,7 +423,11 @@ impl ProviderEngine {
         if let Some(client) = clients.get(&provider.name) {
             return Ok(client.clone());
         }
-        let client = build_client(provider.family, provider.timeout, provider.max_redirects)?;
+        let client = build_client(
+            provider.geolocation_family,
+            provider.timeout,
+            provider.max_redirects,
+        )?;
         clients.insert(provider.name.clone(), client.clone());
         Ok(client)
     }
@@ -524,13 +541,13 @@ mod tests {
         let engine = engine_with_ignored(r#"["lo", "tailscale*", "tun*"]"#);
         assert_eq!(
             engine
-                .resolve_egress_family_with_local(Family::Ipv4, Some(&addrs))
+                .fetch_egress_ip_family_with_local(Family::Ipv4, Some(&addrs))
                 .await
                 .unwrap(),
             "8.8.8.8".parse::<IpAddr>().unwrap()
         );
         let err = engine
-            .resolve_egress_family_with_local(Family::Ipv6, Some(&addrs))
+            .fetch_egress_ip_family_with_local(Family::Ipv6, Some(&addrs))
             .await
             .unwrap_err();
         assert_eq!(err.kind(), "IP_SOURCE_UNAVAILABLE");
@@ -538,7 +555,7 @@ mod tests {
         let engine = engine_with_ignored(r#"["lo", "tailscale*"]"#);
         assert_eq!(
             engine
-                .resolve_egress_family_with_local(Family::Ipv6, Some(&addrs))
+                .fetch_egress_ip_family_with_local(Family::Ipv6, Some(&addrs))
                 .await
                 .unwrap(),
             "2001:4860:4860::8888".parse::<IpAddr>().unwrap()
@@ -554,12 +571,12 @@ mod tests {
         ];
         let engine = engine_with_ignored(r#"["lo", "tailscale*", "tun*"]"#);
         let err = engine
-            .resolve_egress_family_with_local(Family::Ipv4, Some(&addrs))
+            .fetch_egress_ip_family_with_local(Family::Ipv4, Some(&addrs))
             .await
             .unwrap_err();
         assert_eq!(err.kind(), "IP_SOURCE_UNAVAILABLE");
         let err = engine
-            .resolve_egress_family_with_local(Family::Ipv6, Some(&addrs))
+            .fetch_egress_ip_family_with_local(Family::Ipv6, Some(&addrs))
             .await
             .unwrap_err();
         assert_eq!(err.kind(), "IP_SOURCE_UNAVAILABLE");

@@ -37,7 +37,11 @@ fn parse_segments(input: &str, secret_names: &HashSet<String>) -> Result<Vec<Seg
             for _ in 0..=name.chars().count() {
                 chars.next();
             }
-            if name != "ip" && name != "family" && !secret_names.contains(&name) {
+            if name != "ip"
+                && name != "egress_ip_family"
+                && name != "geolocation_family"
+                && !secret_names.contains(&name)
+            {
                 return Err(Error::Config(format!(
                     "unknown template variable {{{name}}} in {input:?}"
                 )));
@@ -66,7 +70,8 @@ fn is_var_char(c: char) -> bool {
 
 /// Validate a `{name}` template without rendering it.
 ///
-/// Allowed variables are `ip`, `family`, and names declared under `[secrets]`.
+/// Allowed variables are `ip`, `egress_ip_family`, `geolocation_family`, and
+/// names declared under `[secrets]`.
 /// Braces that do not wrap a bare identifier are literal, which keeps JSON
 /// request bodies such as `{"considerIp":true}` valid in templates.
 pub fn validate_template(input: &str, secret_names: &HashSet<String>) -> Result<()> {
@@ -87,8 +92,8 @@ pub fn template_variables(input: &str, secret_names: &HashSet<String>) -> Result
 /// Render a validated template.
 ///
 /// When `encode_secrets` is true, secret values are percent-encoded (URL
-/// component safe); `{ip}` and `{family}` are inserted verbatim after the
-/// caller has validated them.
+/// component safe); `{ip}`, `{egress_ip_family}`, `{geolocation_family}` are
+/// inserted verbatim after the caller has validated them.
 pub fn render_template(
     input: &str,
     vars: &HashMap<String, String>,
@@ -168,22 +173,29 @@ mod tests {
 
     #[test]
     fn validates_known_variables_and_literal_json_braces() {
-        validate_template("https://example.test/{ip}/{family}?k={api_key}", &secrets()).unwrap();
+        validate_template(
+            "https://example.test/{ip}/{egress_ip_family}?g={geolocation_family}&k={api_key}",
+            &secrets(),
+        )
+        .unwrap();
         validate_template(r#"{"considerIp":true,"key":"{api_key}"}"#, &secrets()).unwrap();
         validate_template(r#"{"nested":{"a":1}}"#, &secrets()).unwrap();
+        assert!(validate_template("https://example.test/{family}", &secrets()).is_err());
 
         assert_eq!(
             render_template(
-                r#"a={"x":1}&b={api_key}&ip={ip}"#,
+                r#"a={"x":1}&b={api_key}&ip={ip}&e={egress_ip_family}&g={geolocation_family}"#,
                 &HashMap::from([
                     ("api_key".to_string(), "a b/c".to_string()),
                     ("ip".to_string(), "2001:db8::1".to_string()),
+                    ("egress_ip_family".to_string(), "ipv6".to_string()),
+                    ("geolocation_family".to_string(), "ipv4".to_string()),
                 ]),
                 &secrets(),
                 true
             )
             .unwrap(),
-            r#"a={"x":1}&b=a%20b%2Fc&ip=2001:db8::1"#
+            r#"a={"x":1}&b=a%20b%2Fc&ip=2001:db8::1&e=ipv6&g=ipv4"#
         );
         assert_eq!(
             render_template(

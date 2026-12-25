@@ -49,7 +49,8 @@ pub struct ServiceConfig {
 #[derive(Debug, Clone)]
 pub struct IpConfig {
     pub source: IpSource,
-    pub preferred_family: Family,
+    pub egress_ip_family: Family,
+    pub geolocation_family: Family,
     pub allow_private: bool,
     pub ignored_interfaces: Vec<String>,
     pub egress: EgressConfig,
@@ -93,7 +94,8 @@ pub struct ProviderConfig {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
-    pub family: Family,
+    pub egress_ip_family: Family,
+    pub geolocation_family: Family,
     pub source: IpSource,
     pub timeout: Duration,
     pub max_body_bytes: usize,
@@ -185,7 +187,8 @@ impl Default for RawAgent {
 #[serde(deny_unknown_fields, default)]
 struct RawIp {
     source: IpSource,
-    preferred_family: Family,
+    egress_ip_family: Family,
+    geolocation_family: Family,
     allow_private: bool,
     ignored_interfaces: Vec<String>,
     egress: RawEgress,
@@ -195,7 +198,8 @@ impl Default for RawIp {
     fn default() -> Self {
         Self {
             source: IpSource::Egress,
-            preferred_family: Family::Auto,
+            egress_ip_family: Family::Auto,
+            geolocation_family: Family::Auto,
             allow_private: false,
             ignored_interfaces: vec![
                 "lo".to_string(),
@@ -246,7 +250,9 @@ struct RawProvider {
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
-    family: Option<Family>,
+    egress_ip_family: Option<Family>,
+    #[serde(default)]
+    geolocation_family: Option<Family>,
     #[serde(default)]
     source: Option<IpSource>,
     #[serde(default)]
@@ -279,9 +285,11 @@ impl RawConfig {
                 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 || name == "ip"
                 || name == "family"
+                || name == "egress_ip_family"
+                || name == "geolocation_family"
             {
                 return Err(Error::Config(format!(
-                    "invalid secret name {name:?}: must match [A-Za-z_][A-Za-z0-9_]* and not be ip/family"
+                    "invalid secret name {name:?}: must match [A-Za-z_][A-Za-z0-9_]* and not be ip/family/egress_ip_family/geolocation_family"
                 )));
             }
             if value.is_empty() {
@@ -359,7 +367,8 @@ impl RawConfig {
             },
             ip: IpConfig {
                 source: self.ip.source,
-                preferred_family: self.ip.preferred_family,
+                egress_ip_family: self.ip.egress_ip_family,
+                geolocation_family: self.ip.geolocation_family,
                 allow_private: self.ip.allow_private,
                 ignored_interfaces: self.ip.ignored_interfaces,
                 egress: EgressConfig {
@@ -531,7 +540,10 @@ impl RawProvider {
             method,
             headers: header_vec,
             body,
-            family: self.family.unwrap_or(global_ip.preferred_family),
+            egress_ip_family: self.egress_ip_family.unwrap_or(global_ip.egress_ip_family),
+            geolocation_family: self
+                .geolocation_family
+                .unwrap_or(global_ip.geolocation_family),
             source,
             timeout: Duration::from_millis(timeout_ms),
             max_body_bytes,
@@ -643,7 +655,8 @@ mod tests {
 
         [ip]
         source = "egress"
-        preferred_family = "ipv6"
+        egress_ip_family = "ipv6"
+        geolocation_family = "ipv4"
         ignored_interfaces = ["lo", "tun*"]
 
         [secrets]
@@ -675,7 +688,8 @@ mod tests {
         assert_eq!(cfg.service.allowed_desktop_ids, vec!["dms"]);
         assert_eq!(cfg.service.refetch_interval_secs, 300);
         assert_eq!(cfg.ip.source, IpSource::Egress);
-        assert_eq!(cfg.ip.preferred_family, Family::Ipv6);
+        assert_eq!(cfg.ip.egress_ip_family, Family::Ipv6);
+        assert_eq!(cfg.ip.geolocation_family, Family::Ipv4);
         assert_eq!(cfg.providers.len(), 3);
         assert_eq!(cfg.providers[0].name, "c");
         assert_eq!(cfg.providers[1].name, "a");
@@ -776,6 +790,15 @@ gmaps = """#,
             err.to_string().contains("forbidden control characters"),
             "{err}"
         );
+
+        for reserved in ["ip", "family", "egress_ip_family", "geolocation_family"] {
+            let bad_name = with(&format!("[secrets]\n{reserved} = \"value\""));
+            let err = Config::from_toml_str(&bad_name).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid secret name"),
+                "reserved {reserved}: {err}"
+            );
+        }
 
         let negative_accuracy = format!(
             "{}\n{}",
@@ -901,17 +924,17 @@ gmaps = """#,
 
     #[test]
     fn rejects_invalid_family_missing_secret_and_conflicting_filter() {
-        let bad_preferred_family = r#"
+        let bad_egress_family = r#"
             [service]
             allow_all_desktop_ids = true
             [ip]
-            preferred_family = "ipv5"
+            egress_ip_family = "ipv5"
             [[providers]]
             name = "x"
             url = "https://example.test/"
             profile = "gmaps"
         "#;
-        let err = Config::from_toml_str(bad_preferred_family).unwrap_err();
+        let err = Config::from_toml_str(bad_egress_family).unwrap_err();
         assert_eq!(err.kind(), "CONFIG_INVALID");
 
         let bad_provider_family = r#"
@@ -923,7 +946,7 @@ gmaps = """#,
             name = "x"
             url = "https://example.test/"
             profile = "ichnaea"
-            family = "ipv5"
+            geolocation_family = "ipv5"
         "#;
         let err = Config::from_toml_str(bad_provider_family).unwrap_err();
         assert_eq!(err.kind(), "CONFIG_INVALID");
@@ -1021,6 +1044,78 @@ gmaps = """#,
             text.contains("local") || text.contains("invalid ip source"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn parses_split_families_and_rejects_old_fields() {
+        let inherited = r#"
+            [service]
+            allow_all_desktop_ids = true
+            [ip]
+            egress_ip_family = "ipv6"
+            geolocation_family = "ipv4"
+            [[providers]]
+            name = "inherited"
+            url = "https://example.test/{ip}"
+            profile = "gmaps"
+        "#;
+        let cfg = Config::from_toml_str(inherited).unwrap();
+        assert_eq!(cfg.ip.egress_ip_family, Family::Ipv6);
+        assert_eq!(cfg.ip.geolocation_family, Family::Ipv4);
+        assert_eq!(cfg.providers[0].egress_ip_family, Family::Ipv6);
+        assert_eq!(cfg.providers[0].geolocation_family, Family::Ipv4);
+
+        let overridden = r#"
+            [service]
+            allow_all_desktop_ids = true
+            [ip]
+            egress_ip_family = "ipv6"
+            geolocation_family = "ipv4"
+            [[providers]]
+            name = "overridden"
+            url = "https://example.test/{ip}"
+            profile = "gmaps"
+            egress_ip_family = "ipv4"
+            geolocation_family = "auto"
+            [[providers]]
+            name = "partial"
+            url = "https://example.test/{ip}"
+            profile = "gmaps"
+            egress_ip_family = "ipv6"
+        "#;
+        let cfg = Config::from_toml_str(overridden).unwrap();
+        let by_name = |name: &str| cfg.providers.iter().find(|p| p.name == name).unwrap();
+        assert_eq!(by_name("overridden").egress_ip_family, Family::Ipv4);
+        assert_eq!(by_name("overridden").geolocation_family, Family::Auto);
+        assert_eq!(by_name("partial").egress_ip_family, Family::Ipv6);
+        assert_eq!(by_name("partial").geolocation_family, Family::Ipv4);
+
+        let old_global = r#"
+            [service]
+            allow_all_desktop_ids = true
+            [ip]
+            preferred_family = "ipv6"
+            [[providers]]
+            name = "x"
+            url = "https://example.test/"
+            profile = "gmaps"
+        "#;
+        let err = Config::from_toml_str(old_global).unwrap_err();
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+        assert!(err.to_string().contains("preferred_family"), "{err}");
+
+        let old_provider = r#"
+            [service]
+            allow_all_desktop_ids = true
+            [[providers]]
+            name = "x"
+            url = "https://example.test/"
+            profile = "gmaps"
+            family = "ipv4"
+        "#;
+        let err = Config::from_toml_str(old_provider).unwrap_err();
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+        assert!(err.to_string().contains("family"), "{err}");
     }
 
     #[test]

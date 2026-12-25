@@ -92,11 +92,11 @@ async fn respond(mut stream: tokio::net::TcpStream, response: RawResponse) {
     stream.shutdown().await.ok();
 }
 
-async fn start_mock_raw<F>(handler: F) -> MockServer
+async fn start_mock_raw<F>(bind: &str, handler: F) -> MockServer
 where
     F: Fn(&RecordedRequest) -> RawResponse + Send + Sync + 'static,
 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind(bind).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let requests_clone = requests.clone();
@@ -127,7 +127,7 @@ pub async fn start_mock<F>(handler: F) -> MockServer
 where
     F: Fn(&RecordedRequest) -> (u16, String, Option<Duration>) + Send + Sync + 'static,
 {
-    start_mock_raw(move |request| {
+    start_mock_raw("127.0.0.1:0", move |request| {
         let (status, body, delay) = handler(request);
         RawResponse {
             status,
@@ -143,5 +143,12 @@ pub async fn start_mock_headers<F>(handler: F) -> MockServer
 where
     F: Fn(&RecordedRequest) -> RawResponse + Send + Sync + 'static,
 {
-    start_mock_raw(handler).await
+    start_mock_raw("127.0.0.1:0", handler).await
+}
+
+pub async fn start_mock_on<F>(bind: &str, handler: F) -> MockServer
+where
+    F: Fn(&RecordedRequest) -> RawResponse + Send + Sync + 'static,
+{
+    start_mock_raw(bind, handler).await
 }
