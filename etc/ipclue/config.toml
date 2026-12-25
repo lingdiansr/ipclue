@@ -1,4 +1,6 @@
 # Example ipclue configuration. Install to /etc/ipclue/config.toml.
+# Provider presets are bundled under etc/ipclue/presets/ and selectable with `preset`.
+# Explicit fields in a [[providers]] entry override values from the preset.
 
 [service]
 allowed_desktop_ids = ["dms", "xdg-desktop-portal"]
@@ -12,9 +14,9 @@ allowed_ids = ["geoclue-demo-agent"]
 authorize_timeout_secs = 60
 
 [ip]
-source = "egress"                 # egress（获取出口 IP 地址，默认）| connection
-egress_ip_family = "ipv6"        # 获取出口 IP 地址协议族：auto | ipv4 | ipv6
-geolocation_family = "ipv4"       # 获取 IP 地理位置协议族（HTTP/DNS）：auto | ipv4 | ipv6
+source = "egress"
+egress_ip_family = "ipv6"
+geolocation_family = "ipv4"
 allow_private = false
 ignored_interfaces = ["lo", "tailscale*", "tun*", "docker*", "veth*"]
 
@@ -28,34 +30,13 @@ endpoints_v6 = ["https://api6.ipify.org"]
 gmaps = "REPLACE_WITH_GOOGLE_API_KEY"
 
 [[providers]]
-name = "ipinfo"
-url = "https://ipinfo.io/{ip}/json"
-method = "GET"
-egress_ip_family = "ipv6"
-geolocation_family = "ipv4"
-timeout_ms = 5000
-cache_ttl = 600
-parser = "jq"
-filter = '''
-  .loc | split(",") | {
-    lat: .[0] | tonumber,
-    lng: .[1] | tonumber,
-    accuracy: 5000
-  }
-'''
+preset = "ipinfo"
+priority = 0
 
 [[providers]]
-name = "beacondb"
-profile = "ichnaea"
-url = "https://api.beacondb.net/v1/geolocate"
-timeout_ms = 5000
-cache_ttl = 600
+preset = "beacondb"
 priority = 1
 
 [[providers]]
-name = "gmaps"
-profile = "gmaps"
-url = "https://www.googleapis.com/geolocation/v1/geolocate?key={gmaps}"
-timeout_ms = 5000
-cache_ttl = 600
+preset = "gmaps"
 priority = 2

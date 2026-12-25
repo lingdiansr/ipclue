@@ -114,8 +114,12 @@ impl Config {
     }
 
     pub fn from_toml_str(text: &str) -> Result<Self> {
-        let raw: RawConfig =
+        let mut value: toml::Value =
             toml::from_str(text).map_err(|e| Error::Config(format!("parse config: {e}")))?;
+        expand_provider_presets(&mut value)?;
+        let raw: RawConfig = value
+            .try_into()
+            .map_err(|e| Error::Config(format!("parse config: {e}")))?;
         raw.compile()
     }
 
@@ -126,6 +130,81 @@ impl Config {
             .min()
             .unwrap_or(DEFAULT_REFRESH_SECS)
     }
+}
+
+const BUNDLED_PRESETS: &[(&str, &str)] = &[
+    ("ipinfo", include_str!("../etc/ipclue/presets/ipinfo.toml")),
+    (
+        "beacondb",
+        include_str!("../etc/ipclue/presets/beacondb.toml"),
+    ),
+    (
+        "positon",
+        include_str!("../etc/ipclue/presets/positon.toml"),
+    ),
+    (
+        "reallyfreegeoip",
+        include_str!("../etc/ipclue/presets/reallyfreegeoip.toml"),
+    ),
+    ("gmaps", include_str!("../etc/ipclue/presets/gmaps.toml")),
+    (
+        "ip-api-com",
+        include_str!("../etc/ipclue/presets/ip-api-com.toml"),
+    ),
+];
+
+fn bundled_preset(name: &str) -> Result<toml::Value> {
+    let Some((_, text)) = BUNDLED_PRESETS.iter().find(|(preset, _)| *preset == name) else {
+        let available = BUNDLED_PRESETS
+            .iter()
+            .map(|(preset, _)| *preset)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::Config(format!(
+            "unknown provider preset {name:?}; available: {available}"
+        )));
+    };
+    let value: toml::Value = toml::from_str(text)
+        .map_err(|e| Error::Config(format!("bundled provider preset {name:?} is invalid: {e}")))?;
+    if !value.is_table() {
+        return Err(Error::Config(format!(
+            "bundled provider preset {name:?} must be a table"
+        )));
+    }
+    Ok(value)
+}
+
+fn expand_provider_presets(value: &mut toml::Value) -> Result<()> {
+    let Some(root) = value.as_table_mut() else {
+        return Ok(());
+    };
+    let Some(providers) = root
+        .get_mut("providers")
+        .and_then(toml::Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    for (index, provider) in providers.iter_mut().enumerate() {
+        let Some(table) = provider.as_table_mut() else {
+            continue;
+        };
+        let Some(preset_value) = table.remove("preset") else {
+            continue;
+        };
+        let Some(preset_name) = preset_value.as_str() else {
+            return Err(Error::Config(format!(
+                "provider #{index}: preset must be a string"
+            )));
+        };
+        let toml::Value::Table(mut merged) = bundled_preset(preset_name)? else {
+            unreachable!("bundled_preset checks table");
+        };
+        for (key, value) in std::mem::take(table) {
+            merged.insert(key, value);
+        }
+        *provider = toml::Value::Table(merged);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -903,6 +982,76 @@ gmaps = """#,
             "{err}"
         );
         assert!(err.to_string().contains("agent.allowed_ids"), "{err}");
+    }
+
+    #[test]
+    fn loads_bundled_presets_and_allows_overrides() {
+        let base = r#"
+            [service]
+            allow_all_desktop_ids = true
+
+            [secrets]
+            gmaps = "test-key"
+        "#;
+        let expected = [
+            ("ipinfo", "jq"),
+            ("beacondb", "ichnaea"),
+            ("positon", "ichnaea"),
+            ("reallyfreegeoip", "jq"),
+            ("gmaps", "gmaps"),
+            ("ip-api-com", "jq"),
+        ];
+        for (preset, parser) in expected {
+            let toml = format!("{base}\n[[providers]]\npreset = {preset:?}\n");
+            let cfg = Config::from_toml_str(&toml)
+                .unwrap_or_else(|e| panic!("preset {preset} failed: {e}"));
+            assert_eq!(cfg.providers.len(), 1, "preset {preset}");
+            assert_eq!(cfg.providers[0].name, preset, "preset {preset}");
+            assert_eq!(cfg.providers[0].parser.name(), parser, "preset {preset}");
+        }
+
+        let bundle_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("etc/ipclue/presets");
+        let mut files: Vec<String> = std::fs::read_dir(bundle_dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                (path.extension().and_then(|ext| ext.to_str()) == Some("toml")).then(|| {
+                    path.file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap()
+                        .to_string()
+                })
+            })
+            .collect();
+        files.sort();
+        let mut expected_names: Vec<String> = expected
+            .iter()
+            .map(|(name, _)| (*name).to_string())
+            .collect();
+        expected_names.sort();
+        assert_eq!(files, expected_names);
+
+        let overridden = r#"
+            [service]
+            allow_all_desktop_ids = true
+            [[providers]]
+            preset = "ipinfo"
+            name = "custom-ipinfo"
+            geolocation_family = "auto"
+            priority = 9
+        "#;
+        let cfg = Config::from_toml_str(overridden).unwrap();
+        assert_eq!(cfg.providers[0].name, "custom-ipinfo");
+        assert_eq!(cfg.providers[0].egress_ip_family, Family::Ipv6);
+        assert_eq!(cfg.providers[0].geolocation_family, Family::Auto);
+        assert_eq!(cfg.providers[0].priority, 9);
+
+        let unknown = format!("{base}\n[[providers]]\npreset = \"nope\"\n");
+        let err = Config::from_toml_str(&unknown).unwrap_err();
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+        assert!(err.to_string().contains("unknown provider preset"), "{err}");
     }
 
     #[test]

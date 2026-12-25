@@ -1,0 +1,22 @@
+# ipinfo: 通过显式 {ip} 查询出口 IP 地理位置。
+# 实测（test-host）：egress_ip_family = "ipv6" + geolocation_family = "ipv4"
+# 可得到正确的示例城市坐标 23.4567,89.0123（ipinfo.io 没有 AAAA 记录）。
+name = "ipinfo"
+url = "https://ipinfo.io/{ip}/json"
+method = "GET"
+source = "egress"
+egress_ip_family = "ipv6"
+geolocation_family = "ipv4"
+timeout_ms = 15000
+cache_ttl = 600
+negative_cache_ttl_secs = 60
+parser = "jq"
+filter = '''
+  (.loc | split(",")) as $c
+  | {
+      lat: ($c[0] | tonumber),
+      lng: ($c[1] | tonumber),
+      accuracy: 5000,
+      description: .city
+    }
+'''

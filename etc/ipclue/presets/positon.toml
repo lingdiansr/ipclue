@@ -1,0 +1,10 @@
+# Positon（GeoClue2 Ichnaea URL；使用发行版 GeoClue2 配置中的公开 key）。
+# 实测（test-host）：IPv4/IPv6 均返回示例城市 34.7732,113.722，地理数据可能不准确。
+name = "positon"
+profile = "ichnaea"
+url = "https://api.positon.xyz/v1/geolocate?key=REDACTED_POSITON_API_KEY"
+source = "connection"
+geolocation_family = "ipv4"
+timeout_ms = 10000
+cache_ttl = 600
+negative_cache_ttl_secs = 60

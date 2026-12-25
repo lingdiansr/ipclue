@@ -1,0 +1,21 @@
+# ip-api.com（DMS IpClient 使用的接口）。
+# 实测（test-host）：IPv4 connection 返回正确 Example City 12.3456,78.9012；
+# 显式 IPv6 路径 http://ip-api.com/json/{ip} 会返回错误的示例城市坐标 39.9997,116.326，
+# 如需评估 IPv6 可显式覆盖 url/source/egress_ip_family/geolocation_family。
+name = "ip-api-com"
+url = "http://ip-api.com/json/"
+method = "GET"
+source = "connection"
+geolocation_family = "ipv4"
+timeout_ms = 10000
+cache_ttl = 600
+negative_cache_ttl_secs = 60
+parser = "jq"
+filter = '''
+  {
+    lat: .lat,
+    lng: .lon,
+    accuracy: 5000,
+    description: .city
+  }
+'''

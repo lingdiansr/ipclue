@@ -1,0 +1,19 @@
+# reallyfreegeoip（GeoClue2 reallyfreegeoip 方法对应的 JSON API）。
+# 实测（test-host）：当前 IPv4/IPv6 均连接超时，可能不可用。
+name = "reallyfreegeoip"
+url = "https://reallyfreegeoip.org/json/"
+method = "GET"
+source = "connection"
+geolocation_family = "ipv4"
+timeout_ms = 10000
+cache_ttl = 600
+negative_cache_ttl_secs = 60
+parser = "jq"
+filter = '''
+  {
+    lat: .latitude,
+    lng: .longitude,
+    accuracy: 5000,
+    description: .city
+  }
+'''

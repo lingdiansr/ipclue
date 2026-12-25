@@ -152,6 +152,31 @@ cache_ttl = 600
 gmaps = "…"
 ```
 
+### 预设 provider 配置（随包分发）
+
+发布包在 `etc/ipclue/presets/` 随附以下内置预设，可在 `[[providers]]` 中用 `preset = "<name>"` 直接引用；显式写出的字段优先于预设值，`preset` 在解析时展开成完整 provider：
+
+```toml
+[[providers]]
+preset = "ipinfo"
+priority = 0
+
+[[providers]]
+preset = "beacondb"
+priority = 1
+```
+
+| preset | API | 说明 / test-host 实测 |
+|---|---|---|
+| `ipinfo` | `https://ipinfo.io/{ip}/json` | 默认 `egress_ip_family="ipv6"` + `geolocation_family="ipv4"`，返回 `23.4567,89.0123`（示例城市，正确） |
+| `beacondb` | `https://api.beacondb.net/v1/geolocate` | `ichnaea`，固定 IPv4；IPv4 返回 `12.3456,78.9012` 正确，IPv6 会误判示例城市 |
+| `positon` | `https://api.positon.xyz/v1/geolocate?key=…` | `ichnaea`，使用发行版公开 key；test-host 上 IPv4/IPv6 均误判示例城市 |
+| `reallyfreegeoip` | `https://reallyfreegeoip.org/json/` | jq 解析 `.latitude/.longitude/.city`；test-host 上连接超时 |
+| `gmaps` | `https://www.googleapis.com/geolocation/v1/geolocate?key={gmaps}` | `gmaps` profile；必须先在 `[secrets]` 配置有效 `gmaps` key |
+| `ip-api-com` | `http://ip-api.com/json/` | DMS IpClient 使用的 API；IPv4 connection 正确，显式 IPv6 会误判示例城市 |
+
+预设文件直接包含在二进制中（`include_str!` 编译），不依赖运行时文件路径；发布 tarball 同时复制到 `/etc/ipclue/presets/` 供查看和复制/覆盖。未知 preset 会使配置校验返回 `CONFIG_INVALID`。
+
 说明：
 
 - `{ip}` 只能由 IP 选择层解析后填入，不把任意未经校验的内容拼进 URL。
@@ -211,6 +236,7 @@ ipclue/
 │   └── design.md          # 接口、配置、安全与验收细则
 ├── etc/
 │   ├── ipclue/config.toml
+│   ├── ipclue/presets/    # 随包分发的 provider 预设（ipinfo/beacondb/…）
 │   └── systemd/ipclue.service
 └── dbus/
     ├── org.freedesktop.GeoClue2.conf

@@ -157,6 +157,19 @@ filter = '''...'''                    # 内联表达式，或使用 filter_file 
 - `profile = "gmaps"`：默认 `method = "POST"`、`body = '{"considerIp":true}'`、`headers.Content-Type = "application/json"`、`parser = "gmaps"`。
 - 显式写出的 `method`、`body`、`headers`、`parser` 覆盖 profile 默认值；`profile` 与 `parser` 同时出现且 `parser` 不是对应值时，配置校验失败。
 
+**内置 provider 预设（`preset`）**：`[[providers]]` 可写 `preset = "<name>"`，配置解析阶段把 `etc/ipclue/presets/<name>.toml` 的字段作为默认值展开，然后应用该条目中显式写出的字段（显式字段覆盖预设）；未知 preset 返回 `CONFIG_INVALID`。预设文件由 `include_str!` 编入二进制，同时随发布包复制到 `/etc/ipclue/presets/`。随包预设：
+
+| preset | 类型 / family | API | 备注 |
+|---|---|---|---|
+| `ipinfo` | `jq`，`egress_ip_family=ipv6`，`geolocation_family=ipv4` | `https://ipinfo.io/{ip}/json` | 显式 IPv6 + IPv4 HTTP；test-host 返回示例城市 `23.4567,89.0123` |
+| `beacondb` | `ichnaea`，`geolocation_family=ipv4` | `https://api.beacondb.net/v1/geolocate` | IPv4 正确；IPv6 误判示例城市 |
+| `positon` | `ichnaea`，`geolocation_family=ipv4` | `https://api.positon.xyz/v1/geolocate?key=…` | 使用发行版公开 key；test-host 数据误判示例城市 |
+| `reallyfreegeoip` | `jq`，`geolocation_family=ipv4` | `https://reallyfreegeoip.org/json/` | 解析 `.latitude/.longitude/.city`；test-host 超时 |
+| `gmaps` | `gmaps`，`geolocation_family=ipv4` | `https://www.googleapis.com/geolocation/v1/geolocate?key={gmaps}` | 需要 `[secrets].gmaps` 有效 key |
+| `ip-api-com` | `jq`，`geolocation_family=ipv4` | `http://ip-api.com/json/` | DMS IpClient 路径；IPv4 正确，显式 IPv6 误判示例城市 |
+
+`gmaps` 预设引用 `{gmaps}`，没有 `[secrets].gmaps` 时与其他模板变量缺失一样在启动校验失败。预设的显式覆盖测试必须覆盖 `name`、两个 family 字段、`priority`、`source` 等；`preset` 字段在展开后不进入 `RawProvider`。
+
 原生解析器由 Rust `serde` 结构实现，不经过 jq 子进程：
 
 - `ichnaea`：读取 Ichnaea geolocate `v1` 顶层响应：
@@ -306,13 +319,14 @@ WantedBy=multi-user.target
 - 部署前创建静态系统用户/组 `ipclue`（例如 `useradd --system --no-create-home --shell /usr/sbin/nologin ipclue`）；`ipclue.service` 以该用户运行，不使用 `DynamicUser`。
 - D-Bus policy `/usr/share/dbus-1/system.d/org.freedesktop.GeoClue2.conf` 允许 root 和 `ipclue` 占用服务名，默认上下文允许访问 `org.freedesktop.GeoClue2`；同时允许 `root`/`ipclue` 向 `/org/freedesktop/GeoClue2/Agent` 发送 `org.freedesktop.GeoClue2.Agent` 与 `Properties` 调用；服务名称唯一占用。
 - 需要替换系统 GeoClue 时停用并 `mask` 原 `geoclue.service`；二者不能同时运行。
+- 发布包随附配置与预设：`/etc/ipclue/config.toml` 与 `/etc/ipclue/presets/*.toml`（ipinfo、beacondb、positon、reallyfreegeoip、gmaps、ip-api-com）；预设同时编入二进制，运行时无需额外文件即可按名称加载，文件用于查看、复制与显式覆盖。
 - 卸载/回退时应恢复原 GeoClue 服务；配置和过滤文件不自动删除用户数据。
 
 ## 9. 测试与验收
 
 ### 9.1 单元测试
 
-- 配置解析：未知字段/未知模板变量/非法 family/非法 jq 语法/同时设置 filter 与 filter_file/secret 缺失/模板注入拒绝；`profile`/parser 冲突检查。
+- 配置解析：未知字段/未知模板变量/非法 family/非法 jq 语法/同时设置 filter 与 filter_file/secret 缺失/模板注入拒绝；`profile`/parser 冲突检查；`preset` 展开、显式覆盖、未知 preset 报错，并校验 `etc/ipclue/presets/` 目录与内置预设列表一致。
 - 原生 `ichnaea`/`gmaps` 解析器：标准响应、缺少 `accuracy`、额外字段、错误对象（`{"error":{...}}`）、缺失 `location`、非数字/越界/空响应；确认不会启动 jq 子进程。
 - `jq` 解析器（外部 `jq`）：ipinfo `loc` split/tonumber、vore 字符串坐标、gmaps/ipwho.is 样例；缺字段、非数字、越界、空响应、非 JSON、尾部拼接多 JSON、超深 JSON、多输出/非对象输出。
 - profile 覆盖：`ichnaea`/`gmaps` 默认 `POST`、body、`Content-Type`；显式字段覆盖默认值；profile/parser 冲突拒绝。

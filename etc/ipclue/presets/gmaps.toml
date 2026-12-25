@@ -1,0 +1,10 @@
+# Google Geolocation（GeoClue2 gmaps 方法）。
+# 需要在配置 [secrets] 中提供有效的 gmaps API key，否则启动校验会失败。
+name = "gmaps"
+profile = "gmaps"
+url = "https://www.googleapis.com/geolocation/v1/geolocate?key={gmaps}"
+source = "connection"
+geolocation_family = "ipv4"
+timeout_ms = 10000
+cache_ttl = 600
+negative_cache_ttl_secs = 60
