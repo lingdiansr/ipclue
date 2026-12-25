@@ -4,7 +4,7 @@
 
 ## 1. 范围与兼容性定义
 
-`ipclue` 在系统总线上占用 `org.freedesktop.GeoClue2`，向客户端提供 GeoClue2 兼容的 `Manager`、`Client`、`Location` 对象。定位数据仅来自 IP，不实现 WiFi、蜂窝、GPS、NMEA 等来源。
+`ipclue` 在系统总线上占用 `org.freedesktop.GeoClue2`，向客户端提供 GeoClue2 兼容的 `Manager`、`Client`、`Location` 对象。定位数据仅来自 IP。
 
 兼容性分两级：
 
@@ -243,7 +243,6 @@ gmaps = "…"
 5. **资源上限**：受控响应大小（默认 256 KiB）、输出上限（默认 16 KiB）、wall-clock 超时（默认 `timeout_ms`）；设置 `RLIMIT_CPU`、`RLIMIT_AS`、`RLIMIT_NOFILE`；systemd 层再设 `MemoryMax`、`CPUQuota`。
 6. **服务隔离**：`ipclue.service` 使用静态低权限用户/组 `ipclue`（`User=ipclue`、`Group=ipclue`，不使用 `DynamicUser`）、`NoNewPrivileges=yes`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`；仅暴露配置读取路径。
 7. **结果校验**：jq/jaq 非零退出、无输出、多输出、输出非对象、越界/NaN 均视为 provider 失败；不信任 filter 降低限制。
-8. **不可信 filter**：若未来允许非 root 用户配置 filter，必须改用 WASM 插件（wasmtime，fuel/memory/epoch 限制且无文件网络能力）或等价强沙箱；不得沿用“直接 jq 进程”模式。
 
 `filter_file` 路径必须是配置中声明的绝对路径、root 拥有的普通文件，不可被 group/other 写且 world-readable（0644 风格），启动时检查所有者与权限；不允许运行时按请求变量选择 filter 文件。
 
@@ -338,6 +337,5 @@ WantedBy=multi-user.target
 
 - 是否在 v0.2 实现完整 `org.freedesktop.GeoClue2.Agent` 与 portal 兼容。
 - `jaq` 作为自启动 worker 进程的打包、builtin 裁剪清单和与 jq 的特性差异；建议 v0.1 只发外部 `jq` 引擎，`jaq` 作为可选后续引擎。
-- secret 使用 TOML 明文、单独 0600 文件还是 systemd credential。
 - egress 探测端点默认值、隐私影响和超时/缓存策略。
 - 是否需要配置热加载（SIGHUP）以及 reload 时允许多少次失败回退。

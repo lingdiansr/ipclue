@@ -11,7 +11,7 @@
 ## 项目目标
 
 - 对普通 GeoClue2 客户端（DMS、xdg-desktop-portal、桌面天气/夜间模式等）提供可用的 IP 定位服务。
-- 不实现 WiFi、GPS、3G、NMEA 等定位源；只做 IP 定位，能力边界明确。
+- 只做 IP 定位，能力边界明确。
 - 支持任意 HTTP API：
   - 可配置方法、URL 模板、请求头、请求体和超时；
   - 支持显式 IP，也支持由 API 根据连接源地址自行识别；
@@ -24,9 +24,8 @@
 
 ## 非目标
 
-- 不提供完整 GeoClue2 的 WiFi/蜂窝/GPS 定位源。
 - 首版不承诺完整的 `org.freedesktop.GeoClue2.Agent` 授权流程、Flatpak portal 兼容和所有历史接口；这些作为后续阶段。
-- 不内置任意脚本语言解释器；需要复杂逻辑时优先使用 `jq`，必要时扩展 WASM/外部插件，而不是在核心服务里执行不可信脚本。
+- 不内置脚本语言解释器；复杂逻辑使用 `jq`，filter 由 root 管理。
 
 ## 设计概要
 
@@ -161,15 +160,14 @@ gmaps = "…"
 - 输入响应体、输出体、CPU/内存和执行时间均有上限；超时后杀掉整个子进程组。
 - filter 只从 stdin 读取经过预校验的单个 JSON 文档；禁止将 API 响应、URL、IP 或 secret 拼入 filter 源码，filter 内不注入额外输入。模板变量仅用于 HTTP URL/body/headers，并在发送前替换。
 - 输出坐标必须通过有限数值与范围校验：lat ∈ [-90, 90]，lng ∈ [-180, 180]，accuracy 非负；过滤器必须恰好输出一个对象。
-- 若后续允许非管理员编写 filter，改用 WASM 插件（wasmtime + fuel/memory 限制）或严格沙箱，而不是核心进程内直接执行。
 
 ## 部署与共存
 
 - 安装 systemd 服务 `ipclue.service`，以及 `/usr/share/dbus-1/system.d/org.freedesktop.GeoClue2.conf` 和 D-Bus activation 文件；部署前创建静态系统用户/组 `ipclue`（例如 `useradd --system --no-create-home --shell /usr/sbin/nologin ipclue`）。
 - `[service].allowed_uids` 为空时不再限制调用者 UID（仍执行 `DesktopId` 检查）；建议填入允许调用 `Start`/`Stop`/`DeleteClient` 的桌面用户 UID。
 - 替换系统 `geoclue.service` 时二者不能同时占用 `org.freedesktop.GeoClue2`，必须明确只启用其中一个。
-- 本服务只处理 IP 定位，因此 WiFi/GPS 精确请求会退化到城市级；`AvailableAccuracyLevel` 按 IP 能力报告。
-- 若需要保留 WiFi/GPS/portal 的完整行为，更推荐先用 GeoClue + 本地 Ichnaea 适配层；`ipclue` 面向希望完全控制 IP 定位链路、且接受该能力边界的场景。
+- 本服务只处理 IP 定位，因此高精度定位请求会退化到城市级；`AvailableAccuracyLevel` 按 IP 能力报告。
+- 若需要完整 GeoClue 行为，更推荐先用 GeoClue + 本地 Ichnaea 适配层；`ipclue` 面向希望完全控制 IP 定位链路、且接受该能力边界的场景。
 
 ## 目录规划
 
@@ -209,7 +207,7 @@ ipclue/
 1. **MVP**：最小 GeoClue2 对象、DMS 客户端可用、单 HTTP provider、原生 `ichnaea`/`gmaps` 解析、`jq` 解析（`jq` 引擎）、缓存与超时。
 2. **可用性**：多 provider 回退、IPv4/IPv6 选择、配置校验、systemd 打包、D-Bus 集成测试。
 3. **兼容性**：`AvailableAccuracyLevel`/`InUse`/完整属性、客户端生命周期、阈值语义。
-4. **完整接入**：Agent 授权、portal/Flatpak 兼容、WASM/外部插件（按需）。
+4. **完整接入**：Agent 授权、portal/Flatpak 兼容。
 
 详见 [设计文档](docs/design.md)。
 
