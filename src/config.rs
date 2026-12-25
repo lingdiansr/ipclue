@@ -63,12 +63,6 @@ pub struct EgressConfig {
     pub endpoints_v6: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JqEngine {
-    Jq,
-    Jaq,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilterSource {
     Inline(String),
@@ -79,10 +73,7 @@ pub enum FilterSource {
 pub enum ParserConfig {
     Ichnaea,
     Gmaps,
-    Jq {
-        engine: JqEngine,
-        filter: FilterSource,
-    },
+    Jq { filter: FilterSource },
 }
 
 impl ParserConfig {
@@ -247,8 +238,6 @@ struct RawProvider {
     profile: Option<String>,
     #[serde(default)]
     parser: Option<String>,
-    #[serde(default)]
-    jq_engine: Option<String>,
     url: String,
     #[serde(default)]
     method: Option<String>,
@@ -452,19 +441,6 @@ impl RawProvider {
             ParserKind::Ichnaea => ParserConfig::Ichnaea,
             ParserKind::Gmaps => ParserConfig::Gmaps,
             ParserKind::Jq => {
-                let engine = match self.jq_engine.as_deref().unwrap_or("jq") {
-                    "jq" => JqEngine::Jq,
-                    "jaq" => {
-                        return Err(Error::Config(format!(
-                            "provider {name:?}: jq_engine \"jaq\" is not implemented in v0.1; use \"jq\""
-                        )));
-                    }
-                    other => {
-                        return Err(Error::Config(format!(
-                            "provider {name:?}: invalid jq_engine {other:?}"
-                        )));
-                    }
-                };
                 let filter = match (self.filter, self.filter_file) {
                     (Some(_), Some(_)) => {
                         return Err(Error::Config(format!(
@@ -482,7 +458,7 @@ impl RawProvider {
                         )));
                     }
                 };
-                ParserConfig::Jq { engine, filter }
+                ParserConfig::Jq { filter }
             }
         };
 
@@ -609,11 +585,6 @@ fn parse_parser(value: &str) -> Result<ParserKind> {
 }
 
 fn reject_jq_only_fields(name: &str, raw: &RawProvider) -> Result<()> {
-    if raw.jq_engine.is_some() {
-        return Err(Error::Config(format!(
-            "provider {name:?}: jq_engine is only valid with parser = \"jq\""
-        )));
-    }
     if raw.filter.is_some() || raw.filter_file.is_some() {
         return Err(Error::Config(format!(
             "provider {name:?}: filter/filter_file is only valid with parser = \"jq\""
@@ -911,7 +882,7 @@ gmaps = """#,
     }
 
     #[test]
-    fn rejects_jaq_until_worker_is_implemented() {
+    fn rejects_unknown_provider_field() {
         let toml = r#"
             [service]
             allow_all_desktop_ids = true
@@ -919,10 +890,11 @@ gmaps = """#,
             name = "x"
             url = "https://example.test/"
             parser = "jq"
-            jq_engine = "jaq"
+            unknown_field = "value"
             filter = '.'
         "#;
         let err = Config::from_toml_str(toml).unwrap_err();
-        assert!(err.to_string().contains("jaq"));
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+        assert!(err.to_string().contains("unknown_field"));
     }
 }

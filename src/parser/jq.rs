@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use crate::config::{FilterSource, JqEngine};
+use crate::config::FilterSource;
 use crate::error::{Error, Result, truncate_utf8};
 use crate::types::ParsedLocation;
 
@@ -113,18 +113,12 @@ pub async fn validate_filter(filter: &FilterSource) -> Result<()> {
 }
 
 pub async fn parse(
-    engine: JqEngine,
     filter: &FilterSource,
     input: &Value,
     timeout_ms_duration: Duration,
     default_accuracy: f64,
 ) -> Result<ParsedLocation> {
-    match engine {
-        JqEngine::Jq => parse_with_jq(filter, input, timeout_ms_duration, default_accuracy).await,
-        JqEngine::Jaq => Err(Error::Unsupported(
-            "jq_engine \"jaq\" is not implemented in this build".to_string(),
-        )),
-    }
+    parse_with_jq(filter, input, timeout_ms_duration, default_accuracy).await
 }
 
 async fn parse_with_jq(
@@ -418,7 +412,6 @@ mod tests {
     async fn parses_ipinfo_and_string_coordinates() {
         let value = json!({"loc": "12.3456,78.9012"});
         let got = parse(
-            JqEngine::Jq,
             &inline("{lat: (.loc|split(\",\")[0]|tonumber), lng: (.loc|split(\",\")[1]|tonumber), accuracy: 5000}"),
             &value,
             Duration::from_secs(2),
@@ -432,7 +425,6 @@ mod tests {
 
         let value = json!({"detail": {"latitude": "12.3456", "longitude": "78.9012"}});
         let got = parse(
-            JqEngine::Jq,
             &inline("{lat: (.detail.latitude|tonumber), lng: (.detail.longitude|tonumber)}"),
             &value,
             Duration::from_secs(2),
@@ -447,7 +439,6 @@ mod tests {
     async fn rejects_non_object_multiple_outputs_and_timeout() {
         let value = json!({"lat": 1.0, "lng": 2.0});
         let err = parse(
-            JqEngine::Jq,
             &inline("1, 2"),
             &value,
             Duration::from_secs(2),
@@ -458,7 +449,6 @@ mod tests {
         assert_eq!(err.kind(), "PARSE_ERROR");
 
         let err = parse(
-            JqEngine::Jq,
             &inline(".lat"),
             &value,
             Duration::from_secs(2),
@@ -469,7 +459,6 @@ mod tests {
         assert_eq!(err.kind(), "OUTPUT_INVALID");
 
         let err = parse(
-            JqEngine::Jq,
             &inline("reduce range(0; 1000000000000) as $i (0; .+$i)"),
             &value,
             Duration::from_millis(200),
@@ -484,7 +473,6 @@ mod tests {
     async fn rejects_oversized_output() {
         let value = json!({"lat": 1.0, "lng": 2.0});
         let err = parse(
-            JqEngine::Jq,
             &inline("{lat: 1, lng: 2, description: (\"x\" * 20000)}"),
             &value,
             Duration::from_secs(2),

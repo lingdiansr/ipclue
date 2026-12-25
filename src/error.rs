@@ -11,7 +11,6 @@ pub enum Error {
     OutputInvalid(String),
     ProviderApi(String),
     Timeout(String),
-    Unsupported(String),
     Io(String),
 }
 
@@ -27,7 +26,6 @@ impl Error {
             Self::OutputInvalid(_) => "OUTPUT_INVALID",
             Self::ProviderApi(_) => "PROVIDER_API_ERROR",
             Self::Timeout(_) => "PROVIDER_TIMEOUT",
-            Self::Unsupported(_) => "UNSUPPORTED",
             Self::Io(_) => "IO_ERROR",
         }
     }
@@ -45,7 +43,6 @@ impl fmt::Display for Error {
             | Self::OutputInvalid(m)
             | Self::ProviderApi(m)
             | Self::Timeout(m)
-            | Self::Unsupported(m)
             | Self::Io(m) => m,
         };
         write!(f, "{}: {}", self.kind(), msg)

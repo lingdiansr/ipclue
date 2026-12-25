@@ -146,7 +146,6 @@ priority = 10                         # 升序尝试，同优先级按配置顺�
 # 预设与解析（二选一：用 profile 预填，或显式写 parser）
 # profile = "ichnaea"                 # ichnaea | gmaps；预填请求默认值和 parser
 parser = "jq"                         # ichnaea | gmaps | jq（使用 profile 时可省略）
-jq_engine = "jq"                      # jq | jaq；v0.1 仅实现 jq，jaq 配置会被拒绝（预留 worker）
 filter = '''...'''                    # 内联表达式，或使用 filter_file = "/etc/ipclue/filters/xxx.jq"
 ```
 
@@ -172,7 +171,7 @@ filter = '''...'''                    # 内联表达式，或使用 filter_file 
   {"error": {"code": 400, "message": "…", "status": "INVALID_ARGUMENT"}}
   ```
   该响应转为 `PROVIDER_API_ERROR`，附带 `code` 与 `status`；`message` 只写日志，不拼进 D-Bus 错误正文/secret 日志。
-- `jq`：非 Ichnaea/gmaps 的任意 API 唯一表达式模式；v0.1 仅实现 `jq_engine = "jq"`（外部 `jq`，要求 ≥ 1.8.2），`jq_engine = "jaq"` 配置会被明确拒绝，预留给后续独立 worker 进程实现。两者共用同一输出契约和配置校验，不暴露成两个独立 parser 值，避免测试矩阵翻倍。API 响应必须是合法 JSON；非 JSON 响应不在支持范围。不维护额外的 JSON 路径或正则解析器。后续启用 jaq 时，ipinfo、vore、ipwho.is 等示例 filter 必须在两种引擎的 CI 中保持一致，并记录 jaq 未支持的 jq 特性。
+- `jq`：非 Ichnaea/gmaps 的任意 API 唯一表达式模式；使用外部 `jq`（要求 ≥ 1.8.2）。API 响应必须是合法 JSON；非 JSON 响应不在支持范围。不维护额外的 JSON 路径或正则解析器。
 
 Rust 侧共享结构约定（`src/parser/ichnaea.rs`、`src/parser/gmaps.rs` 或共享模块）：
 
@@ -201,7 +200,7 @@ struct LatLng {
 
 `lat`、`lng` 必填；`accuracy`、`timestamp`、`description` 可选。多输出、无输出、非对象输出均视为 `PARSE_ERROR`。
 
-`jq` 模式只接受合法 JSON 响应；服务在把 body 交给 jq/jaq 前先用 `serde_json` 解析为单个文档，限制 body 大小与默认递归深度（128），并拒绝尾部拼接的第二个 JSON 值，防止 jq 流式解析 `input`/`inputs` 读到额外内容。filter 可以是内联 `filter`（作为独立 argv 在 `--` 之后传给子进程，不经 shell；启动时有界编译检查），也可以是 root 拥有的 `filter_file`（通过 `-f` 传入）；两者互斥。`filter_file` 必须是绝对路径、root 拥有的普通文件，不可被 group/other 写且 world-readable（0644 风格），启动时校验权限与所有者。`jq_engine` 与 `filter_file` 一样由 root 配置控制。
+`jq` 模式只接受合法 JSON 响应；服务在把 body 交给 `jq` 前先用 `serde_json` 解析为单个文档，限制 body 大小与默认递归深度（128），并拒绝尾部拼接的第二个 JSON 值，防止 jq 流式解析 `input`/`inputs` 读到额外内容。filter 可以是内联 `filter`（作为独立 argv 在 `--` 之后传给子进程，不经 shell；启动时有界编译检查），也可以是 root 拥有的 `filter_file`（通过 `-f` 传入）；两者互斥。`filter_file` 必须是绝对路径、root 拥有的普通文件，不可被 group/other 写且 world-readable（0644 风格），启动时校验权限与所有者。`filter_file` 由 root 配置控制。
 
 ### 3.4 Secrets
 
@@ -238,23 +237,23 @@ gmaps = "…"
 - 指定协议族但目标域名/接口无该族地址时，记为 provider 失败并回退下一个 provider。
 - `egress` 探测同样使用对应 family endpoint，不能先走 IPv4 探测却声称得到 IPv6 出口。
 
-## 6. jq/jaq 执行安全性
+## 6. jq 执行安全性
 
-威胁模型（v0.1 仅启用外部 `jq`；`jaq` 相关的隔离项为后续启用时的约束）：
+威胁模型（仅使用外部 `jq`）：
 
 - 配置文件与 filter 由 root 控制，但 API 响应是不可信输入。
 - `jq` 表达式本身不执行 shell、不写文件、不直接发网络请求；但其计算可能耗尽 CPU/内存，`env`/`$__loc__`、`input`/`inputs`、模块路径可能泄露进程环境或本地文件。
-- `jq` 是 C 实现，存在解析器/VM 漏洞面，必须使用 ≥ 1.8.2（服务启动时执行 `jq --version` 检查）并持续更新发行版包；`jaq` 是纯 Rust，降低内存安全风险，但两者都可能被计算炸弹耗尽资源，都不能在 D-Bus 线程内同步执行。
+- `jq` 是 C 实现，存在解析器/VM 漏洞面，必须使用 ≥ 1.8.2（服务启动时执行 `jq --version` 检查）并持续更新发行版包；它可能被计算炸弹耗尽资源，不能在 D-Bus 线程内同步执行。
 
 硬性要求：
 
-1. **进程边界**：`ichnaea` 与 `gmaps` 两种原生解析器都在 Rust 进程内执行，不启动子进程；`jq` 模式的两种引擎都必须运行在独立、可 kill 的子进程（`jaq` 也必须是自启动 worker 二进制，不能只用进程内线程——它没有取消 API，深递归/栈溢出会 abort）。超时 kill 整个进程组。
-2. **启动方式**：外部 `jq` 用 `Command::new("jq")` + 参数数组，不经 shell；`filter_file` 通过 `-f <file>`，内联 `filter` 作为 `--` 后的独立 argv；响应 JSON 只从 stdin 输入。禁止把响应/URL/secret 拼入 filter 源码；启动时执行有界语法检查：jq 退出码 3 视为非法 filter 并判配置失败，退出码 5（语法合法但在 null 输入上执行失败）允许，其余非成功退出码判配置失败；jaq Loader/Compiler 错误即配置失败。
-3. **环境与目录**：`env_clear()`，只设置必要 `PATH` 或使用绝对路径；`HOME=/nonexistent`；用每次调用由 `mkdtemp` 创建的私有空临时目录（0500 权限）作为 `-L`，显式替换 jq 默认模块搜索路径（`JQ_LIBRARY_PATH` 不是从环境读取的，不能作为隔离手段）；cwd 置为 `/`；子进程无配置目录读权限。`jaq` 作为库时不要注册 `env`、`input`、文件模块加载器；作为 worker 时同样以纯净环境启动。
-4. **JSON 预校验**：把 body 交给 jq/jaq 前先用 `serde_json` 解析为单个文档，限制 `max_body_bytes` 和默认递归深度（128），拒绝尾部拼接的多个 JSON 值；避免 jq 流式 `input`/`inputs` 读取到额外输入。
+1. **进程边界**：`ichnaea` 与 `gmaps` 两种原生解析器都在 Rust 进程内执行，不启动子进程；`jq` 模式必须运行在独立、可 kill 的子进程。超时 kill 整个进程组。
+2. **启动方式**：外部 `jq` 用 `Command::new("jq")` + 参数数组，不经 shell；`filter_file` 通过 `-f <file>`，内联 `filter` 作为 `--` 后的独立 argv；响应 JSON 只从 stdin 输入。禁止把响应/URL/secret 拼入 filter 源码；启动时执行有界语法检查：jq 退出码 3 视为非法 filter 并判配置失败，退出码 5（语法合法但在 null 输入上执行失败）允许，其余非成功退出码判配置失败。
+3. **环境与目录**：`env_clear()`，只设置必要 `PATH` 或使用绝对路径；`HOME=/nonexistent`；用每次调用由 `mkdtemp` 创建的私有空临时目录（0500 权限）作为 `-L`，显式替换 jq 默认模块搜索路径（`JQ_LIBRARY_PATH` 不是从环境读取的，不能作为隔离手段）；cwd 置为 `/`；子进程无配置目录读权限。
+4. **JSON 预校验**：把 body 交给 `jq` 前先用 `serde_json` 解析为单个文档，限制 `max_body_bytes` 和默认递归深度（128），拒绝尾部拼接的多个 JSON 值；避免 jq 流式 `input`/`inputs` 读取到额外输入。
 5. **资源上限**：受控响应大小（默认 256 KiB）、输出上限（默认 16 KiB）、wall-clock 超时（默认 `timeout_ms`）；设置 `RLIMIT_CPU`、`RLIMIT_AS`、`RLIMIT_NOFILE`；systemd 层再设 `MemoryMax`、`CPUQuota`。
 6. **服务隔离**：`ipclue.service` 使用静态低权限用户/组 `ipclue`（`User=ipclue`、`Group=ipclue`，不使用 `DynamicUser`）、`NoNewPrivileges=yes`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`；仅暴露配置读取路径。
-7. **结果校验**：jq/jaq 非零退出、无输出、多输出、输出非对象、越界/NaN 均视为 provider 失败；不信任 filter 降低限制。
+7. **结果校验**：`jq` 非零退出、无输出、多输出、输出非对象、越界/NaN 均视为 provider 失败；不信任 filter 降低限制。
 
 `filter_file` 路径必须是配置中声明的绝对路径、root 拥有的普通文件，不可被 group/other 写且 world-readable（0644 风格），启动时检查所有者与权限；不允许运行时按请求变量选择 filter 文件。
 
@@ -267,7 +266,7 @@ gmaps = "…"
 - `IP_SOURCE_UNAVAILABLE`：`local`/`egress` 选不到合法地址。
 - `HTTP_ERROR`：连接失败、TLS、超时、非 2xx、重定向超限。
 - `RESPONSE_TOO_LARGE`、`PARSE_ERROR`、`OUTPUT_INVALID`、`PROVIDER_API_ERROR`（Ichnaea/gmaps 错误对象）。
-- `PROVIDER_TIMEOUT`：jq/jaq 执行超时或资源超限。
+- `PROVIDER_TIMEOUT`：`jq` 执行超时或资源超限。
 
 对外 D-Bus 方法错误使用明确前缀（如 `org.freedesktop.GeoClue2.Error.NotAuthorized`）或通用 `org.freedesktop.DBus.Error.Failed` 附带简短原因；日志可包含 provider 名称和错误分类，但不得包含 secret（含 provider URL query/userinfo 与 egress 端点 query/userinfo/fragment）或完整响应体。
 
@@ -311,9 +310,9 @@ WantedBy=multi-user.target
 
 ### 9.1 单元测试
 
-- 配置解析：未知字段/未知模板变量/非法 family/非法 jq/jaq 语法/同时设置 filter 与 filter_file/secret 缺失/模板注入拒绝；`jq_engine` 与 `profile`/parser 互斥检查。
+- 配置解析：未知字段/未知模板变量/非法 family/非法 jq 语法/同时设置 filter 与 filter_file/secret 缺失/模板注入拒绝；`profile`/parser 冲突检查。
 - 原生 `ichnaea`/`gmaps` 解析器：标准响应、缺少 `accuracy`、额外字段、错误对象（`{"error":{...}}`）、缺失 `location`、非数字/越界/空响应；确认不会启动 jq 子进程。
-- `jq` 解析器（外部 `jq` engine）：ipinfo `loc` split/tonumber、vore 字符串坐标、gmaps/ipwho.is 样例；缺字段、非数字、越界、空响应、非 JSON、尾部拼接多 JSON、超深 JSON、多输出/非对象输出；这些示例 filter 在 `jaq` engine 下使用 CI 共同子集复跑并记录差异。
+- `jq` 解析器（外部 `jq`）：ipinfo `loc` split/tonumber、vore 字符串坐标、gmaps/ipwho.is 样例；缺字段、非数字、越界、空响应、非 JSON、尾部拼接多 JSON、超深 JSON、多输出/非对象输出。
 - profile 覆盖：`ichnaea`/`gmaps` 默认 `POST`、body、`Content-Type`；显式字段覆盖默认值；profile/parser 冲突拒绝。
 - IP 选择：接口过滤（loopback、私网、CGNAT、ULA、ignored pattern）、协议族优先与回退；egress 探测 IPv4/IPv6 endpoint 强制族。
 - 缓存：TTL、负缓存、provider 回退、single-flight、stale 上限。
@@ -332,7 +331,7 @@ WantedBy=multi-user.target
 
 ### 9.3 安全测试
 
-- 恶意/死循环 filter（如递归定义、超大 `range`、超大字符串）在超时内被 kill，服务仍可响应其他客户端；`jaq` 栈溢出/abort 不得影响核心 D-Bus 进程。
+- 恶意/死循环 filter（如递归定义、超大 `range`、超大字符串）在超时内被 kill，服务仍可响应其他客户端。
 - filter 中 `env` 看不到源进程 secret；因为预校验为单个 JSON 文档，`input`/`inputs` 无额外输入可读；`-L` 空目录与 `ProtectSystem` 阻止模块路径读取本地文件。
 - 超大响应、慢响应、错误 TLS、重定向循环均在限制内失败；启动时低版本 jq 被拒绝。
 - 日志不含 secret、Authorization 头、provider URL query/userinfo、egress 端点 query/fragment/userinfo 或完整响应体。
@@ -350,6 +349,5 @@ WantedBy=multi-user.target
 
 ## 10. 待决问题
 
-- `jaq` 作为自启动 worker 进程的打包、builtin 裁剪清单和与 jq 的特性差异；建议 v0.1 只发外部 `jq` 引擎，`jaq` 作为可选后续引擎。
 - egress 探测端点默认值、隐私影响和超时/缓存策略。
 - 是否需要配置热加载（SIGHUP）以及 reload 时允许多少次失败回退。

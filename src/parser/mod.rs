@@ -24,7 +24,7 @@ pub async fn parse_response(
     match &provider.parser {
         ParserConfig::Ichnaea => ichnaea::parse(body, default_accuracy),
         ParserConfig::Gmaps => gmaps::parse(body, default_accuracy),
-        ParserConfig::Jq { engine, filter } => {
+        ParserConfig::Jq { filter } => {
             // Validate the body as exactly one JSON document before handing it
             // to jq. serde_json rejects trailing non-whitespace content and
             // enforces its default recursion limit of 128.
@@ -34,7 +34,7 @@ pub async fn parse_response(
                     provider.name
                 ))
             })?;
-            jq::parse(*engine, filter, &value, provider.timeout, default_accuracy).await
+            jq::parse(filter, &value, provider.timeout, default_accuracy).await
         }
     }
 }
@@ -58,7 +58,7 @@ pub async fn validate_runtime(config: &crate::config::Config) -> Result<()> {
         .providers
         .iter()
         .filter_map(|provider| match &provider.parser {
-            ParserConfig::Jq { filter, .. } => Some(filter),
+            ParserConfig::Jq { filter } => Some(filter),
             _ => None,
         })
         .collect();

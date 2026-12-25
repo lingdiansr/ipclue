@@ -1,12 +1,12 @@
 # ipclue
 
-`ipclue` 是一个用 Rust 编写的 **GeoClue2 兼容的 IP 定位服务**。它占用标准系统总线名称 `org.freedesktop.GeoClue2`，但只实现 IP 定位源，并通过配置化 HTTP provider + `jq` 表达式（v0.1 外部 `jq`；`jaq` 引擎预留）接入任意返回位置信息的 JSON API。
+`ipclue` 是一个用 Rust 编写的 **GeoClue2 兼容的 IP 定位服务**。它占用标准系统总线名称 `org.freedesktop.GeoClue2`，但只实现 IP 定位源，并通过配置化 HTTP provider + 外部 `jq` 表达式（要求 `jq ≥ 1.8.2`）接入任意返回位置信息的 JSON API。
 
 ## 状态
 
 当前为 **v0.1 MVP + GeoClue2 客户端生命周期/Agent 授权（已实现）**：`ichnaea` / `gmaps` / 外部 `jq` 解析、任意 JSON API 配置、IP 选择（local/egress/connection）、HTTP provider 回退与缓存、GeoClue2 `Manager` / `Client` / `Location` D-Bus 服务、`GetClient` 按 peer 复用与 `CreateClient`/`DeleteClient`、peer 断连回收、`AddAgent` 与 `AuthorizeApp`/`MaxAccuracyLevel` 授权、`xdg-desktop-portal` 兼容（Flatpak 应用经 portal 使用位置，直连系统总线时按 cgroup 解析应用 ID）、systemd 与 D-Bus 配置示例。
 
-尚未实现：`jq_engine = "jaq"`（v0.1 配置校验会明确拒绝；预留为后续独立 worker 引擎）。行为契约以本文和 [设计文档](docs/design.md) 为准。
+行为契约以本文和 [设计文档](docs/design.md) 为准。
 
 ## 项目目标
 
@@ -16,7 +16,7 @@
   - 可配置方法、URL 模板、请求头、请求体和超时；
   - 支持显式 IP，也支持由 API 根据连接源地址自行识别；
   - Rust 原生支持 Ichnaea URL（GeoClue2 的 `[ip] url` 响应格式）和 Google gmaps 响应格式，无需再写 jq；
-  - 其他任意 JSON API 通过 `parser = "jq"` 表达式解析（v0.1 使用外部 `jq` ≥ 1.8.2；`jq_engine = "jaq"` 预留为后续独立 worker）；不维护额外的 JSON/正则解析器；
+  - 其他任意 JSON API 通过 `parser = "jq"` 表达式解析（使用外部 `jq ≥ 1.8.2`）；不维护额外的 JSON/正则解析器；
   - 支持 provider 优先级回退、缓存和负缓存。
 - 明确区分“要查询的 IP”与“请求 API 的出口”：支持 IPv4/IPv6 协议族选择、连接源、公网出口探测和本机接口地址四类来源。
 - 安全默认：配置由 root 管理；`jq` 表达式不作为可信代码在核心服务进程中运行；所有响应都做长度、时长和数值校验。
@@ -39,7 +39,7 @@ org.freedesktop.GeoClue2 D-Bus 服务（Rust + zbus）
 │   └── local：筛选本机接口的全局单播地址
 ├── Provider 流水线
 │   ├── HTTP 请求（reqwest + rustls）
-│   ├── 解析器：ichnaea / gmaps / jq（v0.1 外部 jq；jaq 预留）
+│   ├── 解析器：ichnaea / gmaps / jq（外部 jq）
 │   ├── 缓存、退避、provider 回退链
 │   └── 坐标/精度/时间戳校验
 └── 配置 /etc/ipclue/config.toml + 安全的 jq 进程边界
@@ -155,7 +155,7 @@ gmaps = "…"
 - `{ip}` 只能由 IP 选择层解析后填入，不把任意未经校验的内容拼进 URL。
 - `profile = "ichnaea"` / `parser = "ichnaea"`：Rust 原生处理 Ichnaea geolocate 响应 `{"location":{"lat","lng"},"accuracy"}`；`profile` 同时预填 `POST`、`{"considerIp":true}` 和 `Content-Type: application/json`。
 - `profile = "gmaps"` / `parser = "gmaps"`：Rust 原生处理 Google Geolocation 响应 `{"location":{"lat","lng"},"accuracy"}` 及 `{"error":{...}}` 错误对象；`profile` 同样预填 POST JSON 请求。
-- 其他任意 JSON API 必须使用 `parser = "jq"`；v0.1 仅支持外部 `jq`（`jq_engine = "jq"`，要求 ≥ 1.8.2），`jaq` 引擎预留待实现。过滤器读取响应 JSON，输出统一为 `{lat, lng, accuracy?, timestamp?, description?}`。非 JSON 响应 API 不在支持范围。
+- 其他任意 JSON API 必须使用 `parser = "jq"`；使用外部 `jq`（要求 ≥ 1.8.2）。过滤器读取响应 JSON，输出统一为 `{lat, lng, accuracy?, timestamp?, description?}`。非 JSON 响应 API 不在支持范围。
 - provider 按顺序尝试；失败、超时、非法坐标或空响应会回退到下一个 provider。
 - API key 等 secrets 由服务在 URL/body/header 模板中替换，不进入 `jq` 子进程环境；URL 插值做百分号编码，JSON body 插值做 JSON 字符串转义；secret 不能为空且不得包含 CR/LF/NUL 控制字符。
 
@@ -164,7 +164,7 @@ gmaps = "…"
 `jq` 过滤器本身没有 shell 执行或文件写入能力，但仍可能造成资源耗尽或读取环境/模块路径中的信息。实现必须遵守：
 
 - 配置文件和 jq filter 文件由 root 持有；服务使用静态低权限账户 `ipclue`（systemd `User=ipclue`/`Group=ipclue`）运行。`filter_file` 必须是绝对路径、root 所有、不可被 group/other 写且 world-readable（0644 风格）。
-- 外部 `jq` 必须为 ≥ 1.8.2（启动时检查版本，包含 1.8.2 的安全修复）；以参数数组直接启动，不经过 shell；响应 JSON 先按单个 JSON 文档校验（限制深度，拒绝尾部拼接 JSON）再通过 stdin 传入；`env_clear()`，用每次调用新建的私有空临时目录（`mkdtemp`，0500 权限）作为 `-L` 模块路径，替代默认模块搜索路径。后续启用 `jaq` 引擎时也必须运行在独立可 kill 的进程，不在 D-Bus 线程内执行。
+- 外部 `jq` 必须为 ≥ 1.8.2（启动时检查版本，包含 1.8.2 的安全修复）；以参数数组直接启动，不经过 shell；响应 JSON 先按单个 JSON 文档校验（限制深度，拒绝尾部拼接 JSON）再通过 stdin 传入；`env_clear()`，用每次调用新建的私有空临时目录（`mkdtemp`，0500 权限）作为 `-L` 模块路径，替代默认模块搜索路径。
 - 输入响应体、输出体、CPU/内存和执行时间均有上限；超时后杀掉整个子进程组。
 - filter 只从 stdin 读取经过预校验的单个 JSON 文档；禁止将 API 响应、URL、IP 或 secret 拼入 filter 源码，filter 内不注入额外输入。模板变量仅用于 HTTP URL/body/headers，并在发送前替换。
 - 输出坐标必须通过有限数值与范围校验：lat ∈ [-90, 90]，lng ∈ [-180, 180]，accuracy 非负；过滤器必须恰好输出一个对象。
