@@ -4,7 +4,7 @@
 
 ## 状态
 
-当前为 **v0.1 MVP + GeoClue2 客户端生命周期/Agent 授权（已实现）**：`ichnaea` / `gmaps` / 外部 `jq` 解析、任意 JSON API 配置、IP 选择（local/egress/connection）、HTTP provider 回退与缓存、GeoClue2 `Manager` / `Client` / `Location` D-Bus 服务、`GetClient` 按 peer 复用与 `CreateClient`/`DeleteClient`、peer 断连回收、`AddAgent` 与 `AuthorizeApp`/`MaxAccuracyLevel` 授权、`xdg-desktop-portal` 兼容（Flatpak 应用经 portal 使用位置，直连系统总线时按 cgroup 解析应用 ID）、systemd 与 D-Bus 配置示例。
+当前为 **v0.2.0（已实现）**：`ichnaea` / `gmaps` / 外部 `jq` 解析、任意 JSON API 配置、IP 选择（local/egress/connection）、HTTP provider 回退与缓存、GeoClue2 `Manager` / `Client` / `Location` D-Bus 服务、`GetClient` 按 peer 复用与 `CreateClient`/`DeleteClient`、peer 断连回收、`AddAgent` 与 `AuthorizeApp`/`MaxAccuracyLevel` 授权、`xdg-desktop-portal` 兼容（Flatpak 应用经 portal 使用位置，直连系统总线时按 cgroup 解析应用 ID）、systemd 与 D-Bus 配置示例。
 
 行为契约以本文和 [设计文档](docs/design.md) 为准。
 
