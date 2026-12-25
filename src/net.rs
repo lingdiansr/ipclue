@@ -92,4 +92,74 @@ mod tests {
         assert!(check_url_family("http://[::1]/", Family::Ipv4).is_err());
         assert!(check_url_family("http://example.test/", Family::Ipv6).is_ok());
     }
+
+    #[tokio::test]
+    async fn family_resolver_filters_localhost() {
+        let name = "localhost".parse::<reqwest::dns::Name>().unwrap();
+        let addrs: Vec<SocketAddr> = FamilyResolver {
+            family: Family::Ipv4,
+        }
+        .resolve(name)
+        .await
+        .unwrap()
+        .collect();
+        assert!(!addrs.is_empty());
+        assert!(
+            addrs.iter().all(|addr| addr.is_ipv4()),
+            "unexpected IPv4 resolver addrs: {addrs:?}"
+        );
+
+        let name = "localhost".parse::<reqwest::dns::Name>().unwrap();
+        let addrs: Vec<SocketAddr> = FamilyResolver {
+            family: Family::Ipv6,
+        }
+        .resolve(name)
+        .await
+        .unwrap()
+        .collect();
+        assert!(!addrs.is_empty());
+        assert!(
+            addrs.iter().all(|addr| addr.is_ipv6()),
+            "unexpected IPv6 resolver addrs: {addrs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_client_enforces_family_after_dns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_clone = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = build_client(Family::Ipv4, Duration::from_secs(2), 0).unwrap();
+        let response = client
+            .get(format!("http://localhost:{port}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        let client = build_client(Family::Ipv6, Duration::from_secs(2), 0).unwrap();
+        let result = client.get(format!("http://localhost:{port}/")).send().await;
+        assert!(result.is_err(), "IPv6 client reached IPv4-only listener");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
 }

@@ -1,3 +1,5 @@
+mod common;
+
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,6 +11,7 @@ use tokio::net::TcpListener;
 use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy, interface};
 
+use common::{MockServer, start_mock};
 use ipclue::config::Config;
 
 async fn start_json_server(body: &'static str) -> u16 {
@@ -985,4 +988,858 @@ async fn wait_for_manager(conn: &Connection) -> Proxy<'static> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("ipclue D-Bus service did not appear");
+}
+
+async fn wait_for_requests_at_least(server: &MockServer, n: usize) {
+    for _ in 0..250 {
+        if server.requests.lock().unwrap().len() >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let count = server.requests.lock().unwrap().len();
+    panic!("mock server saw {count} requests, expected at least {n}");
+}
+
+async fn next_location_update<S>(
+    signals: &mut S,
+    timeout: Duration,
+    context: &str,
+) -> (OwnedObjectPath, OwnedObjectPath)
+where
+    S: futures_util::Stream<Item = zbus::Message> + Unpin,
+{
+    let message = tokio::time::timeout(timeout, signals.next())
+        .await
+        .unwrap_or_else(|_| panic!("{context}: LocationUpdated timed out"))
+        .unwrap_or_else(|| panic!("{context}: signal stream ended"));
+    message.body().deserialize().unwrap()
+}
+
+async fn location_proxy(conn: &Connection, path: &OwnedObjectPath) -> Proxy<'static> {
+    Proxy::new_owned(
+        conn.clone(),
+        "org.freedesktop.GeoClue2",
+        path.as_str().to_string(),
+        "org.freedesktop.GeoClue2.Location",
+    )
+    .await
+    .unwrap()
+}
+
+#[test]
+fn dbus_introspect_flow() {
+    if std::env::var("IPCLUE_DBUS_CHILD").ok().as_deref() == Some("1") {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let status = Command::new("dbus-run-session")
+        .arg("--")
+        .arg(&exe)
+        .arg("--exact")
+        .arg("dbus_introspect_child")
+        .arg("--nocapture")
+        .env("IPCLUE_DBUS_CHILD", "1")
+        .status()
+        .expect("run dbus-run-session");
+    assert!(status.success(), "isolated D-Bus introspect test failed");
+}
+
+#[test]
+fn dbus_introspect_child() {
+    if std::env::var("IPCLUE_DBUS_CHILD").ok().as_deref() != Some("1") {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = start_mock(|_req| (200, r#"{"lat":1.0,"lng":2.0}"#.to_string(), None)).await;
+        let port = server.port;
+        let config = Config::from_toml_str(&format!(
+            r#"
+            [service]
+            allowed_desktop_ids = ["dms"]
+
+            [ip]
+            source = "connection"
+
+            [[providers]]
+            name = "mock"
+            url = "http://127.0.0.1:{port}/"
+            parser = "jq"
+            filter = "."
+            timeout_ms = 2000
+            cache_ttl_secs = 60
+            "#
+        ))
+        .unwrap();
+        let service_task = tokio::spawn(async move {
+            let _ = ipclue::dbus::run_service(config, true).await;
+        });
+
+        let conn = Connection::session().await.unwrap();
+        let manager = wait_for_manager(&conn).await;
+
+        let manager_xml = manager.introspect().await.unwrap();
+        for needle in [
+            r#"<interface name="org.freedesktop.GeoClue2.Manager">"#,
+            r#"method name="GetClient""#,
+            r#"method name="CreateClient""#,
+            r#"method name="AddAgent""#,
+            r#"method name="DeleteClient""#,
+            r#"<property name="InUse" type="b" access="read"/>"#,
+            r#"<property name="AvailableAccuracyLevel" type="u" access="read"/>"#,
+        ] {
+            assert!(
+                manager_xml.contains(needle),
+                "manager introspection missing {needle:?}: {manager_xml}"
+            );
+        }
+
+        let client_path: OwnedObjectPath = manager.call("CreateClient", &()).await.unwrap();
+        let client = client_proxy(&conn, &client_path).await;
+        let client_xml = client.introspect().await.unwrap();
+        for needle in [
+            r#"<interface name="org.freedesktop.GeoClue2.Client">"#,
+            r#"method name="Start""#,
+            r#"method name="Stop""#,
+            r#"<property name="DesktopId" type="s" access="readwrite"/>"#,
+            r#"<property name="RequestedAccuracyLevel" type="u" access="readwrite"/>"#,
+            r#"<property name="TimeThreshold" type="u" access="readwrite"/>"#,
+            r#"<property name="DistanceThreshold" type="u" access="readwrite"/>"#,
+            r#"<property name="Active" type="b" access="read"/>"#,
+            r#"<property name="Location" type="o" access="read"/>"#,
+        ] {
+            assert!(
+                client_xml.contains(needle),
+                "client introspection missing {needle:?}: {client_xml}"
+            );
+        }
+
+        let mut signals = client.receive_signal("LocationUpdated").await.unwrap();
+        client.set_property("DesktopId", "dms").await.unwrap();
+        client.call::<_, _, ()>("Start", &()).await.unwrap();
+        let (old_path, new_path) =
+            next_location_update(&mut signals, Duration::from_secs(5), "introspect").await;
+        assert_eq!(old_path.as_str(), "/");
+
+        let location = location_proxy(&conn, &new_path).await;
+        let location_xml = location.introspect().await.unwrap();
+        for needle in [
+            r#"<interface name="org.freedesktop.GeoClue2.Location">"#,
+            r#"<property name="Latitude" type="d" access="read"/>"#,
+            r#"<property name="Longitude" type="d" access="read"/>"#,
+            r#"<property name="Accuracy" type="d" access="read"/>"#,
+            r#"<property name="Altitude" type="d" access="read"/>"#,
+            r#"<property name="Speed" type="d" access="read"/>"#,
+            r#"<property name="Heading" type="d" access="read"/>"#,
+            r#"<property name="Timestamp" type="t" access="read"/>"#,
+            r#"<property name="Description" type="s" access="read"/>"#,
+        ] {
+            assert!(
+                location_xml.contains(needle),
+                "location introspection missing {needle:?}: {location_xml}"
+            );
+        }
+        let latitude: f64 = location.get_property("Latitude").await.unwrap();
+        assert_eq!(latitude, 1.0);
+        client.call::<_, _, ()>("Stop", &()).await.unwrap();
+        service_task.abort();
+    });
+}
+
+#[test]
+fn dbus_shared_refresh_flow() {
+    if std::env::var("IPCLUE_DBUS_CHILD").ok().as_deref() == Some("1") {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let status = Command::new("dbus-run-session")
+        .arg("--")
+        .arg(&exe)
+        .arg("--exact")
+        .arg("dbus_shared_refresh_child")
+        .arg("--nocapture")
+        .env("IPCLUE_DBUS_CHILD", "1")
+        .status()
+        .expect("run dbus-run-session");
+    assert!(
+        status.success(),
+        "isolated D-Bus shared refresh test failed"
+    );
+}
+
+#[test]
+fn dbus_shared_refresh_child() {
+    if std::env::var("IPCLUE_DBUS_CHILD").ok().as_deref() != Some("1") {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = start_mock(|_req| {
+            (
+                200,
+                r#"{"location":{"lat":1.0,"lng":2.0}}"#.to_string(),
+                None,
+            )
+        })
+        .await;
+        let port = server.port;
+        let config = Config::from_toml_str(&format!(
+            r#"
+            [service]
+            allowed_desktop_ids = ["dms"]
+            refetch_interval_secs = 60
+
+            [ip]
+            source = "connection"
+
+            [[providers]]
+            name = "mock"
+            profile = "ichnaea"
+            url = "http://127.0.0.1:{port}/"
+            timeout_ms = 2000
+            cache_ttl_secs = 60
+            "#
+        ))
+        .unwrap();
+        let service_task = tokio::spawn(async move {
+            let _ = ipclue::dbus::run_service(config, true).await;
+        });
+
+        let conn = Connection::session().await.unwrap();
+        let manager = wait_for_manager(&conn).await;
+
+        let a_path: OwnedObjectPath = manager.call("CreateClient", &()).await.unwrap();
+        let b_path: OwnedObjectPath = manager.call("CreateClient", &()).await.unwrap();
+        let a = client_proxy(&conn, &a_path).await;
+        let b = client_proxy(&conn, &b_path).await;
+        let mut a_signals = a.receive_signal("LocationUpdated").await.unwrap();
+        let mut b_signals = b.receive_signal("LocationUpdated").await.unwrap();
+        a.set_property("DesktopId", "dms").await.unwrap();
+        b.set_property("DesktopId", "dms").await.unwrap();
+        a.call::<_, _, ()>("Start", &()).await.unwrap();
+        b.call::<_, _, ()>("Start", &()).await.unwrap();
+
+        let (_, a_new) =
+            next_location_update(&mut a_signals, Duration::from_secs(5), "shared A").await;
+        let (_, b_new) =
+            next_location_update(&mut b_signals, Duration::from_secs(5), "shared B").await;
+        let a_loc = location_proxy(&conn, &a_new).await;
+        let b_loc = location_proxy(&conn, &b_new).await;
+        let a_lat: f64 = a_loc.get_property("Latitude").await.unwrap();
+        let a_lng: f64 = a_loc.get_property("Longitude").await.unwrap();
+        let b_lat: f64 = b_loc.get_property("Latitude").await.unwrap();
+        let b_lng: f64 = b_loc.get_property("Longitude").await.unwrap();
+        assert_eq!(a_lat, 1.0);
+        assert_eq!(a_lng, 2.0);
+        assert_eq!(b_lat, 1.0);
+        assert_eq!(b_lng, 2.0);
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            1,
+            "shared engine must issue one HTTP request"
+        );
+        a.call::<_, _, ()>("Stop", &()).await.unwrap();
+        b.call::<_, _, ()>("Stop", &()).await.unwrap();
+        service_task.abort();
+    });
+}
+
+#[test]
+fn dbus_time_threshold_flow() {
+    if std::env::var("IPCLUE_DBUS_CHILD").ok().as_deref() == Some("1") {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let status = Command::new("dbus-run-session")
+        .arg("--")
+        .arg(&exe)
+        .arg("--exact")
+        .arg("dbus_time_threshold_child")
+        .arg("--nocapture")
+        .env("IPCLUE_DBUS_CHILD", "1")
+        .status()
+        .expect("run dbus-run-session");
+    assert!(
+        status.success(),
+        "isolated D-Bus time threshold test failed"
+    );
+}
+
+#[test]
+fn dbus_time_threshold_child() {
+    if std::env::var("IPCLUE_DBUS_CHILD").ok().as_deref() != Some("1") {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = start_mock(|_req| {
+            (
+                200,
+                r#"{"location":{"lat":1.0,"lng":2.0},"accuracy":5000}"#.to_string(),
+                None,
+            )
+        })
+        .await;
+        let port = server.port;
+        let config = Config::from_toml_str(&format!(
+            r#"
+            [service]
+            allowed_desktop_ids = ["dms"]
+            refetch_interval_secs = 1
+            max_stale_secs = 0
+
+            [ip]
+            source = "connection"
+
+            [[providers]]
+            name = "mock"
+            profile = "ichnaea"
+            url = "http://127.0.0.1:{port}/"
+            timeout_ms = 2000
+            cache_ttl_secs = 1
+            negative_cache_ttl_secs = 0
+            "#
+        ))
+        .unwrap();
+        let service_task = tokio::spawn(async move {
+            let _ = ipclue::dbus::run_service(config, true).await;
+        });
+
+        let conn = Connection::session().await.unwrap();
+        let manager = wait_for_manager(&conn).await;
+
+        let a_path: OwnedObjectPath = manager.call("CreateClient", &()).await.unwrap();
+        let a = client_proxy(&conn, &a_path).await;
+        let mut a_signals = a.receive_signal("LocationUpdated").await.unwrap();
+        a.set_property("DesktopId", "dms").await.unwrap();
+        a.set_property("TimeThreshold", 10u32).await.unwrap();
+        a.call::<_, _, ()>("Start", &()).await.unwrap();
+        let (_, a_new) =
+            next_location_update(&mut a_signals, Duration::from_secs(5), "time A").await;
+        let a_loc = location_proxy(&conn, &a_new).await;
+        let a_lat: f64 = a_loc.get_property("Latitude").await.unwrap();
+        assert_eq!(a_lat, 1.0);
+
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            1,
+            "10s time threshold must not refetch within 2.3s"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), a_signals.next())
+                .await
+                .is_err(),
+            "10s time threshold emitted an extra LocationUpdated"
+        );
+        a.call::<_, _, ()>("Stop", &()).await.unwrap();
+        assert!(wait_for_bool(&a, "Active", false).await);
+        drop(a_signals);
+
+        let b_path: OwnedObjectPath = manager.call("CreateClient", &()).await.unwrap();
+        let b = client_proxy(&conn, &b_path).await;
+        let mut b_signals = b.receive_signal("LocationUpdated").await.unwrap();
+        b.set_property("DesktopId", "dms").await.unwrap();
+        b.set_property("TimeThreshold", 0u32).await.unwrap();
+        b.call::<_, _, ()>("Start", &()).await.unwrap();
+        let (_, b_new1) =
+            next_location_update(&mut b_signals, Duration::from_secs(5), "time B first").await;
+        let b_loc1 = location_proxy(&conn, &b_new1).await;
+        let b_lat1: f64 = b_loc1.get_property("Latitude").await.unwrap();
+        assert_eq!(b_lat1, 1.0);
+        let (_, b_new2) =
+            next_location_update(&mut b_signals, Duration::from_secs(4), "time B second").await;
+        assert_ne!(b_new2.as_str(), b_new1.as_str());
+        wait_for_requests_at_least(&server, 3).await;
+        assert!(server.requests.lock().unwrap().len() >= 3);
+
+        b.call::<_, _, ()>("Stop", &()).await.unwrap();
+        service_task.abort();
+    });
+}
+
+#[test]
+fn dbus_distance_threshold_flow() {
+    if std::env::var("IPCLUE_DBUS_CHILD").ok().as_deref() == Some("1") {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let status = Command::new("dbus-run-session")
+        .arg("--")
+        .arg(&exe)
+        .arg("--exact")
+        .arg("dbus_distance_threshold_child")
+        .arg("--nocapture")
+        .env("IPCLUE_DBUS_CHILD", "1")
+        .status()
+        .expect("run dbus-run-session");
+    assert!(
+        status.success(),
+        "isolated D-Bus distance threshold test failed"
+    );
+}
+
+#[test]
+fn dbus_distance_threshold_child() {
+    if std::env::var("IPCLUE_DBUS_CHILD").ok().as_deref() != Some("1") {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let server = start_mock(move |_req| {
+            let n = calls_clone.fetch_add(1, AtomicOrdering::SeqCst);
+            let (lat, lng) = match n {
+                0 => (1.0, 2.0),
+                1 => (1.0001, 2.0),
+                _ => (1.01, 2.0),
+            };
+            (
+                200,
+                format!(r#"{{"location":{{"lat":{lat},"lng":{lng}}},"accuracy":5000}}"#),
+                None,
+            )
+        })
+        .await;
+        let port = server.port;
+        let config = Config::from_toml_str(&format!(
+            r#"
+            [service]
+            allowed_desktop_ids = ["dms"]
+            refetch_interval_secs = 1
+            max_stale_secs = 0
+
+            [ip]
+            source = "connection"
+
+            [[providers]]
+            name = "mock"
+            profile = "ichnaea"
+            url = "http://127.0.0.1:{port}/"
+            timeout_ms = 2000
+            cache_ttl_secs = 1
+            negative_cache_ttl_secs = 0
+            "#
+        ))
+        .unwrap();
+        let service_task = tokio::spawn(async move {
+            let _ = ipclue::dbus::run_service(config, true).await;
+        });
+
+        let conn = Connection::session().await.unwrap();
+        let manager = wait_for_manager(&conn).await;
+
+        let client_path: OwnedObjectPath = manager.call("CreateClient", &()).await.unwrap();
+        let client = client_proxy(&conn, &client_path).await;
+        client.set_property("DesktopId", "dms").await.unwrap();
+        client
+            .set_property("DistanceThreshold", 1000u32)
+            .await
+            .unwrap();
+
+        let latitudes = Arc::new(Mutex::new(Vec::new()));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let collector_conn = conn.clone();
+        let collector_path = client_path.clone();
+        let collector_latitudes = latitudes.clone();
+        let collector = tokio::spawn(async move {
+            let proxy = client_proxy(&collector_conn, &collector_path).await;
+            let mut signals = proxy.receive_signal("LocationUpdated").await.unwrap();
+            let _ = ready_tx.send(());
+            while let Some(message) = signals.next().await {
+                let Ok((_, new_path)) = message
+                    .body()
+                    .deserialize::<(OwnedObjectPath, OwnedObjectPath)>()
+                else {
+                    continue;
+                };
+                let Ok(location) = Proxy::new_owned(
+                    collector_conn.clone(),
+                    "org.freedesktop.GeoClue2",
+                    new_path.as_str().to_string(),
+                    "org.freedesktop.GeoClue2.Location",
+                )
+                .await
+                else {
+                    continue;
+                };
+                if let Ok(latitude) = location.get_property::<f64>("Latitude").await {
+                    collector_latitudes.lock().unwrap().push(latitude);
+                }
+            }
+        });
+        ready_rx.await.expect("collector subscription failed");
+
+        client.call::<_, _, ()>("Start", &()).await.unwrap();
+        wait_for_requests_at_least(&server, 3).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        client.call::<_, _, ()>("Stop", &()).await.unwrap();
+        collector.abort();
+        let _ = collector.await;
+
+        let collected = latitudes.lock().unwrap().clone();
+        assert_eq!(
+            collected.len(),
+            2,
+            "unexpected latitude sequence: {collected:?}"
+        );
+        assert!(
+            (collected[0] - 1.0).abs() < 1e-9,
+            "first latitude: {}",
+            collected[0]
+        );
+        assert!(
+            (collected[1] - 1.01).abs() < 1e-9,
+            "second latitude: {}",
+            collected[1]
+        );
+        assert!(
+            collected.iter().all(|lat| (lat - 1.0001).abs() > 1e-9),
+            "below-threshold latitude was published: {collected:?}"
+        );
+        service_task.abort();
+    });
+}
+
+#[test]
+fn dbus_filter_timeout_survives_flow() {
+    if std::env::var("IPCLUE_DBUS_CHILD").ok().as_deref() == Some("1") {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let status = Command::new("dbus-run-session")
+        .arg("--")
+        .arg(&exe)
+        .arg("--exact")
+        .arg("dbus_filter_timeout_survives_child")
+        .arg("--nocapture")
+        .env("IPCLUE_DBUS_CHILD", "1")
+        .status()
+        .expect("run dbus-run-session");
+    assert!(
+        status.success(),
+        "isolated D-Bus filter timeout test failed"
+    );
+}
+
+#[test]
+fn dbus_filter_timeout_survives_child() {
+    if std::env::var("IPCLUE_DBUS_CHILD").ok().as_deref() != Some("1") {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = start_mock(|req| match req.path.as_str() {
+            "/slow" => (200, "{}".to_string(), None),
+            "/fast" => (
+                200,
+                r#"{"location":{"lat":12.3456,"lng":78.9012},"accuracy":5000}"#.to_string(),
+                None,
+            ),
+            _ => (404, "{}".to_string(), None),
+        })
+        .await;
+        let port = server.port;
+        let config = Config::from_toml_str(&format!(
+            r#"
+            [service]
+            allowed_desktop_ids = ["dms"]
+
+            [ip]
+            source = "connection"
+
+            [[providers]]
+            name = "slow-filter"
+            url = "http://127.0.0.1:{port}/slow"
+            parser = "jq"
+            filter = 'if . == null then {{lat: 0, lng: 0}} else reduce range(0; 1000000000000) as $i (0; .+$i) end'
+            timeout_ms = 800
+            priority = 0
+
+            [[providers]]
+            name = "fast"
+            url = "http://127.0.0.1:{port}/fast"
+            profile = "ichnaea"
+            priority = 1
+            "#
+        ))
+        .unwrap();
+        let service_task = tokio::spawn(async move {
+            let _ = ipclue::dbus::run_service(config, true).await;
+        });
+
+        let conn = Connection::session().await.unwrap();
+        let manager = wait_for_manager(&conn).await;
+
+        let client_path: OwnedObjectPath = manager.call("CreateClient", &()).await.unwrap();
+        let client = client_proxy(&conn, &client_path).await;
+        let mut signals = client.receive_signal("LocationUpdated").await.unwrap();
+        client.set_property("DesktopId", "dms").await.unwrap();
+        client.call::<_, _, ()>("Start", &()).await.unwrap();
+
+        let mut saw_slow = false;
+        for _ in 0..250 {
+            if server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|req| req.path == "/slow")
+            {
+                saw_slow = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_slow, "slow provider was never requested");
+
+        let conn2 = Connection::session().await.unwrap();
+        let manager2 = wait_for_manager(&conn2).await;
+        let started = std::time::Instant::now();
+        let created: OwnedObjectPath = manager2.call("CreateClient", &()).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "CreateClient blocked for {elapsed:?} while jq filter ran"
+        );
+        assert!(
+            created
+                .as_str()
+                .starts_with("/org/freedesktop/GeoClue2/Client/"),
+            "invalid created client path: {}",
+            created.as_str()
+        );
+
+        let (old_path, new_path) = next_location_update(
+            &mut signals,
+            Duration::from_secs(4),
+            "filter timeout",
+        )
+        .await;
+        assert_eq!(old_path.as_str(), "/");
+        let location = location_proxy(&conn, &new_path).await;
+        let latitude: f64 = location.get_property("Latitude").await.unwrap();
+        let longitude: f64 = location.get_property("Longitude").await.unwrap();
+        assert!(
+            (latitude - 12.3456).abs() < 1e-9,
+            "latitude {latitude}"
+        );
+        assert!(
+            (longitude - 78.9012).abs() < 1e-9,
+            "longitude {longitude}"
+        );
+        assert!(
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|req| req.path == "/fast"),
+            "fast provider was not requested after the slow filter timed out"
+        );
+        client.call::<_, _, ()>("Stop", &()).await.unwrap();
+        service_task.abort();
+    });
+}
+
+#[test]
+fn dbus_provider_http_flow() {
+    if std::env::var("IPCLUE_DBUS_CHILD").ok().as_deref() == Some("1") {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    for case in ["ipinfo", "ichnaea", "gmaps"] {
+        let status = Command::new("dbus-run-session")
+            .arg("--")
+            .arg(&exe)
+            .arg("--exact")
+            .arg("dbus_provider_http_child")
+            .arg("--nocapture")
+            .env("IPCLUE_DBUS_CHILD", "1")
+            .env("IPCLUE_PROVIDER_CASE", case)
+            .status()
+            .expect("run dbus-run-session");
+        assert!(status.success(), "provider http case {case} failed");
+    }
+}
+
+#[test]
+fn dbus_provider_http_child() {
+    if std::env::var("IPCLUE_DBUS_CHILD").ok().as_deref() != Some("1") {
+        return;
+    }
+    let case = std::env::var("IPCLUE_PROVIDER_CASE").unwrap_or_else(|_| "ipinfo".to_string());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = match case.as_str() {
+            "ipinfo" => {
+                start_mock(|_req| {
+                    (
+                        200,
+                        r#"{"loc":"12.3456,78.9012"}"#.to_string(),
+                        None,
+                    )
+                })
+                .await
+            }
+            "ichnaea" => {
+                start_mock(|_req| {
+                    (
+                        200,
+                        r#"{"location":{"lat":1.0,"lng":2.0},"accuracy":5000}"#.to_string(),
+                        None,
+                    )
+                })
+                .await
+            }
+            "gmaps" => {
+                start_mock(|_req| {
+                    (
+                        200,
+                        r#"{"location":{"lat":3.0,"lng":4.0},"accuracy":1200}"#.to_string(),
+                        None,
+                    )
+                })
+                .await
+            }
+            other => panic!("unknown provider case: {other}"),
+        };
+        let port = server.port;
+        let config = match case.as_str() {
+            "ipinfo" => Config::from_toml_str(&format!(
+                r#"
+                [service]
+                allowed_desktop_ids = ["dms"]
+
+                [ip]
+                source = "connection"
+
+                [[providers]]
+                name = "ipinfo"
+                url = "http://127.0.0.1:{port}/ipinfo"
+                parser = "jq"
+                filter = '{{lat: (.loc|split(",")[0]|tonumber), lng: (.loc|split(",")[1]|tonumber)}}'
+                method = "GET"
+                timeout_ms = 2000
+                "#
+            ))
+            .unwrap(),
+            "ichnaea" => Config::from_toml_str(&format!(
+                r#"
+                [service]
+                allowed_desktop_ids = ["dms"]
+
+                [ip]
+                source = "connection"
+
+                [[providers]]
+                name = "ichnaea"
+                profile = "ichnaea"
+                url = "http://127.0.0.1:{port}/ichnaea"
+                timeout_ms = 2000
+                "#
+            ))
+            .unwrap(),
+            "gmaps" => Config::from_toml_str(&format!(
+                r#"
+                [service]
+                allowed_desktop_ids = ["dms"]
+
+                [ip]
+                source = "connection"
+
+                [secrets]
+                gmaps = "test-key"
+
+                [[providers]]
+                name = "gmaps"
+                profile = "gmaps"
+                url = "http://127.0.0.1:{port}/gmaps?key={{gmaps}}"
+                timeout_ms = 2000
+                "#
+            ))
+            .unwrap(),
+            other => panic!("unknown provider case: {other}"),
+        };
+        let service_task = tokio::spawn(async move {
+            let _ = ipclue::dbus::run_service(config, true).await;
+        });
+
+        let conn = Connection::session().await.unwrap();
+        let manager = wait_for_manager(&conn).await;
+        let client_path: OwnedObjectPath = manager.call("GetClient", &()).await.unwrap();
+        let client = client_proxy(&conn, &client_path).await;
+        let mut signals = client.receive_signal("LocationUpdated").await.unwrap();
+        client.set_property("DesktopId", "dms").await.unwrap();
+        client.call::<_, _, ()>("Start", &()).await.unwrap();
+
+        let (old_path, new_path) =
+            next_location_update(&mut signals, Duration::from_secs(5), "provider http").await;
+        assert_eq!(old_path.as_str(), "/");
+        let location = location_proxy(&conn, &new_path).await;
+        let latitude: f64 = location.get_property("Latitude").await.unwrap();
+        let longitude: f64 = location.get_property("Longitude").await.unwrap();
+        let accuracy: f64 = location.get_property("Accuracy").await.unwrap();
+
+        let recorded = server.requests.lock().unwrap().clone();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected exactly one provider request: {recorded:?}"
+        );
+        let request = &recorded[0];
+        match case.as_str() {
+            "ipinfo" => {
+                assert_eq!(request.method, "GET");
+                assert_eq!(request.path, "/ipinfo");
+                assert_eq!(request.content_type, None);
+                assert_eq!(request.body, "");
+                assert!((latitude - 12.3456).abs() < 1e-9, "latitude {latitude}");
+                assert!((longitude - 78.9012).abs() < 1e-9, "longitude {longitude}");
+            }
+            "ichnaea" => {
+                assert_eq!(request.method, "POST");
+                assert_eq!(request.path, "/ichnaea");
+                assert_eq!(request.content_type.as_deref(), Some("application/json"));
+                assert_eq!(request.body, r#"{"considerIp":true}"#);
+                assert!((latitude - 1.0).abs() < 1e-9);
+                assert!((longitude - 2.0).abs() < 1e-9);
+                assert_eq!(accuracy, 5000.0);
+            }
+            "gmaps" => {
+                assert_eq!(request.method, "POST");
+                assert_eq!(request.path, "/gmaps?key=test-key");
+                assert_eq!(request.content_type.as_deref(), Some("application/json"));
+                assert_eq!(request.body, r#"{"considerIp":true}"#);
+                assert!((latitude - 3.0).abs() < 1e-9);
+                assert!((longitude - 4.0).abs() < 1e-9);
+                assert_eq!(accuracy, 1200.0);
+            }
+            other => panic!("unknown provider case: {other}"),
+        }
+        client.call::<_, _, ()>("Stop", &()).await.unwrap();
+        service_task.abort();
+    });
 }

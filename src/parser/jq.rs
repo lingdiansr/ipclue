@@ -17,18 +17,29 @@ const MAX_JQ_STDERR_BYTES: usize = 64 * 1024;
 const FILTER_VALIDATE_TIMEOUT: Duration = Duration::from_secs(2);
 const MIN_JQ_VERSION: (u32, u32, u32) = (1, 8, 2);
 
+#[cfg(test)]
+thread_local! {
+    static JQ_PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn jq_parse_calls_on_thread() -> usize {
+    JQ_PARSE_CALLS.with(|calls| calls.get())
+}
+
 pub async fn check_jq_version() -> Result<()> {
-    let output = timeout(
-        Duration::from_secs(2),
-        Command::new("jq")
-            .arg("--version")
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .output(),
-    )
-    .await
-    .map_err(|_| Error::Config("jq --version timed out".to_string()))?
-    .map_err(|e| Error::Config(format!("cannot run jq: {e}")))?;
+    let mut cmd = Command::new("jq");
+    cmd.arg("--version")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin");
+    check_jq_version_command(cmd).await
+}
+
+async fn check_jq_version_command(mut cmd: Command) -> Result<()> {
+    let output = timeout(Duration::from_secs(2), cmd.output())
+        .await
+        .map_err(|_| Error::Config("jq --version timed out".to_string()))?
+        .map_err(|e| Error::Config(format!("cannot run jq: {e}")))?;
     if !output.status.success() {
         return Err(Error::Config(format!(
             "jq --version failed: {}",
@@ -127,6 +138,8 @@ async fn parse_with_jq(
     timeout_ms_duration: Duration,
     default_accuracy: f64,
 ) -> Result<ParsedLocation> {
+    #[cfg(test)]
+    JQ_PARSE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let empty_dir = EmptyJqDir::new()?;
     let mut cmd = jq_command(&empty_dir.path, filter, false);
     let mut child = cmd
@@ -481,5 +494,173 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.kind(), "OUTPUT_INVALID");
+    }
+
+    #[tokio::test]
+    async fn parses_vore_gmaps_and_ipwho_sample_filters() {
+        let vore = json!({"latitude": "12.3456", "longitude": "78.9012"});
+        let got = parse(
+            &inline("{lat: (.latitude|tonumber), lng: (.longitude|tonumber)}"),
+            &vore,
+            Duration::from_secs(2),
+            ParsedLocation::DEFAULT_ACCURACY,
+        )
+        .await
+        .unwrap();
+        assert!((got.latitude - 12.3456).abs() < 1e-9);
+        assert!((got.longitude - 78.9012).abs() < 1e-9);
+
+        let gmaps = json!({"location": {"lat": 12.3456, "lng": 78.9012}, "accuracy": 1200});
+        let got = parse(
+            &inline("{lat: .location.lat, lng: .location.lng, accuracy: .accuracy}"),
+            &gmaps,
+            Duration::from_secs(2),
+            ParsedLocation::DEFAULT_ACCURACY,
+        )
+        .await
+        .unwrap();
+        assert!((got.latitude - 12.3456).abs() < 1e-9);
+        assert!((got.longitude - 78.9012).abs() < 1e-9);
+        assert_eq!(got.accuracy, 1200.0);
+
+        let ipwho = json!({
+            "success": true,
+            "latitude": 12.3456,
+            "longitude": 78.9012,
+            "city": "Example City"
+        });
+        let got = parse(
+            &inline("{lat: .latitude, lng: .longitude, description: .city}"),
+            &ipwho,
+            Duration::from_secs(2),
+            ParsedLocation::DEFAULT_ACCURACY,
+        )
+        .await
+        .unwrap();
+        assert!((got.latitude - 12.3456).abs() < 1e-9);
+        assert!((got.longitude - 78.9012).abs() < 1e-9);
+        assert_eq!(got.description, "Example City");
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_nonnumeric_and_out_of_range_fields() {
+        for input in [
+            json!({"lng": 2}),
+            json!({"lat": "x", "lng": 2}),
+            json!({"lat": 91, "lng": 2}),
+            json!({"lat": 1, "lng": 2, "accuracy": -1}),
+            json!({"lat": 1, "lng": 2, "timestamp": 1.5}),
+        ] {
+            let err = parse(
+                &inline("."),
+                &input,
+                Duration::from_secs(2),
+                ParsedLocation::DEFAULT_ACCURACY,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), "OUTPUT_INVALID", "input {input}: {err}");
+        }
+
+        let err = parse(
+            &inline("empty"),
+            &json!({}),
+            Duration::from_secs(2),
+            ParsedLocation::DEFAULT_ACCURACY,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), "PARSE_ERROR");
+    }
+
+    #[tokio::test]
+    async fn jq_child_env_and_module_paths_are_isolated() {
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe { std::env::remove_var("IPCLUE_TEST_SECRET") };
+            }
+        }
+
+        unsafe { std::env::set_var("IPCLUE_TEST_SECRET", "parent-secret") };
+        let env_guard = EnvGuard;
+        let got = parse(
+            &inline(
+                "if ($ENV.IPCLUE_TEST_SECRET // \"\") == \"\" then {lat: 1, lng: 2} else error(\"secret leaked\") end",
+            ),
+            &json!({}),
+            Duration::from_secs(2),
+            ParsedLocation::DEFAULT_ACCURACY,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.latitude, 1.0);
+        assert_eq!(got.longitude, 2.0);
+        drop(env_guard);
+
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("ipclue-jq-mod-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_guard = DirGuard(dir.clone());
+        std::fs::write(dir.join("evil.jq"), "{lat: 1, lng: 2}").unwrap();
+        std::fs::write(dir.join("main.jq"), "include \"evil\"; .").unwrap();
+        let result = parse(
+            &FilterSource::File(dir.join("main.jq")),
+            &json!({"lat": 1.0, "lng": 2.0}),
+            Duration::from_secs(2),
+            ParsedLocation::DEFAULT_ACCURACY,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "filter directory module was loaded: {result:?}"
+        );
+        drop(dir_guard);
+    }
+
+    #[tokio::test]
+    async fn rejects_recursive_filter_within_timeout() {
+        let started = std::time::Instant::now();
+        let err = parse(
+            &inline("def f: f; f"),
+            &json!({}),
+            Duration::from_millis(500),
+            ParsedLocation::DEFAULT_ACCURACY,
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "recursive filter took {elapsed:?}: {err}"
+        );
+        assert!(
+            matches!(err.kind(), "PARSE_ERROR" | "PROVIDER_TIMEOUT"),
+            "unexpected error kind: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_low_jq_version_with_fake_command() {
+        let mut old = Command::new("/bin/sh");
+        old.arg("-c").arg("echo jq-1.7.0");
+        let err = check_jq_version_command(old).await.unwrap_err();
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+        assert!(err.to_string().contains("too old"), "{err}");
+
+        let mut current = Command::new("/bin/sh");
+        current.arg("-c").arg("echo jq-1.8.2");
+        check_jq_version_command(current).await.unwrap();
     }
 }

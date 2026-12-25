@@ -1,115 +1,12 @@
-use std::sync::{Arc, Mutex};
+mod common;
+
+use std::sync::Arc;
 use std::time::Duration;
 
+use common::{RawResponse, start_mock, start_mock_headers};
 use ipclue::config::Config;
 use ipclue::provider::ProviderEngine;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-#[derive(Debug, Clone)]
-struct RecordedRequest {
-    method: String,
-    path: String,
-    content_type: Option<String>,
-    body: String,
-}
-
-struct MockServer {
-    port: u16,
-    requests: Arc<Mutex<Vec<RecordedRequest>>>,
-}
-
-async fn read_http_request(stream: &mut tokio::net::TcpStream) -> RecordedRequest {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 1024];
-    loop {
-        let n = stream.read(&mut chunk).await.unwrap();
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-    }
-    let header_end = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4)
-        .unwrap_or(buf.len());
-    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-    let mut lines = head.split("\r\n");
-    let mut first = lines.next().unwrap_or("").split_whitespace();
-    let method = first.next().unwrap_or("").to_string();
-    let path = first.next().unwrap_or("").to_string();
-    let mut content_length = 0usize;
-    let mut content_type = None;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
-            }
-            if name.eq_ignore_ascii_case("content-type") {
-                content_type = Some(value.trim().to_string());
-            }
-        }
-    }
-    let mut body = buf[header_end..].to_vec();
-    while body.len() < content_length {
-        let n = stream.read(&mut chunk).await.unwrap();
-        if n == 0 {
-            break;
-        }
-        body.extend_from_slice(&chunk[..n]);
-    }
-    body.truncate(content_length);
-    RecordedRequest {
-        method,
-        path,
-        content_type,
-        body: String::from_utf8_lossy(&body).to_string(),
-    }
-}
-
-async fn respond(mut stream: tokio::net::TcpStream, status: u16, body: &str) {
-    let response = format!(
-        "HTTP/1.1 {status} TEST\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(response.as_bytes()).await.unwrap();
-    stream.shutdown().await.ok();
-}
-
-async fn start_mock<F>(handler: F) -> MockServer
-where
-    F: Fn(&RecordedRequest) -> (u16, String, Option<Duration>) + Send + Sync + 'static,
-{
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let requests_clone = requests.clone();
-    let handler = Arc::new(handler);
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let requests = requests_clone.clone();
-            let handler = handler.clone();
-            tokio::spawn(async move {
-                let mut stream = stream;
-                let request = read_http_request(&mut stream).await;
-                requests.lock().unwrap().push(request.clone());
-                let (status, body, delay) = handler(&request);
-                if let Some(delay) = delay {
-                    tokio::time::sleep(delay).await;
-                }
-                respond(stream, status, &body).await;
-            });
-        }
-    });
-    MockServer { port, requests }
-}
 
 #[tokio::test]
 async fn falls_back_across_providers_and_caches_success() {
@@ -540,4 +437,347 @@ async fn redacts_egress_endpoint_credentials_in_errors() {
     let text = err.to_string();
     assert!(!text.contains("leak-me"), "leaked credential in: {text}");
     assert!(text.contains("HTTP 500"), "missing status in: {text}");
+}
+
+#[tokio::test]
+async fn cache_ttl_expires_and_refetches() {
+    let server = start_mock(|_req| {
+        (
+            200,
+            r#"{"location":{"lat":12.3456,"lng":78.9012},"accuracy":1234}"#.to_string(),
+            None,
+        )
+    })
+    .await;
+    let port = server.port;
+    let config = Config::from_toml_str(&format!(
+        r#"
+        [service]
+        allow_all_desktop_ids = true
+        [ip]
+        source = "connection"
+        [[providers]]
+        name = "cached"
+        profile = "ichnaea"
+        url = "http://127.0.0.1:{port}/cached"
+        timeout_ms = 2000
+        cache_ttl_secs = 1
+        "#
+    ))
+    .unwrap();
+    let engine = ProviderEngine::new(config);
+
+    let first = engine.fetch().await.unwrap().location;
+    assert_eq!(first.latitude, 12.3456);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+
+    let second = engine.fetch().await.unwrap().location;
+    assert_eq!(second.latitude, first.latitude);
+    assert_eq!(second.longitude, first.longitude);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let third = engine.fetch().await.unwrap().location;
+    assert_eq!(third.latitude, first.latitude);
+    assert_eq!(third.longitude, first.longitude);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn negative_cache_expires_and_allows_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = calls.clone();
+    let server = start_mock(move |_req| {
+        let n = calls_clone.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            (500, r#"{"error":"down"}"#.to_string(), None)
+        } else {
+            (
+                200,
+                r#"{"location":{"lat":12.3456,"lng":78.9012},"accuracy":1234}"#.to_string(),
+                None,
+            )
+        }
+    })
+    .await;
+    let port = server.port;
+    let config = Config::from_toml_str(&format!(
+        r#"
+        [service]
+        allow_all_desktop_ids = true
+        [ip]
+        source = "connection"
+        [[providers]]
+        name = "retry"
+        profile = "ichnaea"
+        url = "http://127.0.0.1:{port}/retry"
+        timeout_ms = 2000
+        cache_ttl_secs = 0
+        negative_cache_ttl_secs = 1
+        "#
+    ))
+    .unwrap();
+    let engine = ProviderEngine::new(config);
+
+    assert!(engine.fetch().await.is_err());
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert!(engine.fetch().await.is_err());
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let location = engine.fetch().await.unwrap().location;
+    assert_eq!(location.latitude, 12.3456);
+    assert_eq!(location.longitude, 78.9012);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn single_flight_merges_concurrent_fetches() {
+    let server = start_mock(|_req| {
+        (
+            200,
+            r#"{"location":{"lat":1.0,"lng":2.0},"accuracy":1234}"#.to_string(),
+            Some(Duration::from_millis(200)),
+        )
+    })
+    .await;
+    let port = server.port;
+    let config = Config::from_toml_str(&format!(
+        r#"
+        [service]
+        allow_all_desktop_ids = true
+        [ip]
+        source = "connection"
+        [[providers]]
+        name = "shared"
+        profile = "ichnaea"
+        url = "http://127.0.0.1:{port}/shared"
+        timeout_ms = 2000
+        cache_ttl_secs = 60
+        "#
+    ))
+    .unwrap();
+    let engine = ProviderEngine::new(config);
+
+    let (a, b) = tokio::join!(engine.fetch(), engine.fetch());
+    let a = a.unwrap().location;
+    let b = b.unwrap().location;
+    assert_eq!(a.latitude, 1.0);
+    assert_eq!(a.longitude, 2.0);
+    assert_eq!(b.latitude, a.latitude);
+    assert_eq!(b.longitude, a.longitude);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn stale_result_expires_after_max_stale_secs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = calls.clone();
+    let server = start_mock(move |_req| {
+        let n = calls_clone.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            (
+                200,
+                r#"{"location":{"lat":12.3456,"lng":78.9012},"accuracy":1234}"#.to_string(),
+                None,
+            )
+        } else {
+            (500, r#"{"error":"down"}"#.to_string(), None)
+        }
+    })
+    .await;
+    let port = server.port;
+    let config = Config::from_toml_str(&format!(
+        r#"
+        [service]
+        allow_all_desktop_ids = true
+        max_stale_secs = 1
+        [ip]
+        source = "connection"
+        [[providers]]
+        name = "stale"
+        profile = "ichnaea"
+        url = "http://127.0.0.1:{port}/stale"
+        timeout_ms = 2000
+        cache_ttl_secs = 0
+        negative_cache_ttl_secs = 0
+        "#
+    ))
+    .unwrap();
+    let engine = ProviderEngine::new(config);
+
+    let first = engine.fetch().await.unwrap();
+    assert!(first.fresh);
+    assert_eq!(first.location.latitude, 12.3456);
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(engine.fetch().await.is_err());
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn rejects_redirect_loops() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    let port_slot = Arc::new(AtomicU16::new(0));
+    let port_clone = port_slot.clone();
+    let server = start_mock_headers(move |_req| {
+        let port = port_clone.load(Ordering::SeqCst);
+        RawResponse {
+            status: 302,
+            headers: vec![(
+                "Location".to_string(),
+                format!("http://127.0.0.1:{port}/loop"),
+            )],
+            body: String::new(),
+            delay: None,
+        }
+    })
+    .await;
+    let port = server.port;
+    port_slot.store(port, Ordering::SeqCst);
+    let config = Config::from_toml_str(&format!(
+        r#"
+        [service]
+        allow_all_desktop_ids = true
+        [ip]
+        source = "connection"
+        [[providers]]
+        name = "redirect"
+        profile = "ichnaea"
+        url = "http://127.0.0.1:{port}/loop"
+        timeout_ms = 2000
+        max_redirects = 2
+        "#
+    ))
+    .unwrap();
+    let engine = ProviderEngine::new(config);
+    let err = engine.fetch().await.unwrap_err();
+    assert_eq!(err.kind(), "HTTP_ERROR");
+    assert_eq!(server.requests.lock().unwrap().len(), 3);
+    assert!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|req| req.path == "/loop")
+    );
+}
+
+#[tokio::test]
+async fn fails_on_tls_handshake_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            drop(stream);
+        }
+    });
+    let config = Config::from_toml_str(&format!(
+        r#"
+        [service]
+        allow_all_desktop_ids = true
+        [ip]
+        source = "connection"
+        [[providers]]
+        name = "tls"
+        profile = "ichnaea"
+        url = "https://127.0.0.1:{port}/secure"
+        timeout_ms = 2000
+        "#
+    ))
+    .unwrap();
+    let engine = ProviderEngine::new(config);
+    let err = engine.fetch().await.unwrap_err();
+    assert_eq!(err.kind(), "HTTP_ERROR");
+    let text = err.to_string();
+    assert!(!text.contains("127.0.0.1"), "error leaked URL host: {text}");
+    assert!(!text.contains("/secure"), "error leaked URL path: {text}");
+}
+
+#[test]
+fn provider_log_redaction_flow() {
+    if std::env::var("IPCLUE_LOG_CHILD").ok().as_deref() == Some("1") {
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "provider_log_redaction_child", "--nocapture"])
+        .env("IPCLUE_LOG_CHILD", "1")
+        .output()
+        .expect("run provider log redaction child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "child failed: stdout={stdout} stderr={stderr}"
+    );
+    let combined = format!("{stdout}{stderr}");
+    for forbidden in [
+        "top-secret-value",
+        "header-secret-value",
+        "body-sensitive-value",
+    ] {
+        assert!(
+            !combined.contains(forbidden),
+            "log leaked {forbidden}: {combined}"
+        );
+    }
+    assert!(
+        combined.contains("ipclue: provider log-redaction failed:"),
+        "missing provider failure log: {combined}"
+    );
+    assert!(
+        combined.contains("HTTP status 500"),
+        "missing HTTP status log: {combined}"
+    );
+}
+
+#[tokio::test]
+async fn provider_log_redaction_child() {
+    if std::env::var("IPCLUE_LOG_CHILD").ok().as_deref() != Some("1") {
+        return;
+    }
+    let server =
+        start_mock(|_req| (500, r#"{"error":"body-sensitive-value"}"#.to_string(), None)).await;
+    let port = server.port;
+    let config = Config::from_toml_str(&format!(
+        r#"
+        [service]
+        allow_all_desktop_ids = true
+        [ip]
+        source = "connection"
+        [secrets]
+        api = "top-secret-value"
+        [[providers]]
+        name = "log-redaction"
+        parser = "jq"
+        filter = "."
+        url = "http://127.0.0.1:{port}/fail?key={{api}}"
+        timeout_ms = 2000
+        headers = {{ Authorization = "Bearer header-secret-value" }}
+        "#
+    ))
+    .unwrap();
+    let engine = ProviderEngine::new(config);
+    let err = engine.fetch().await.unwrap_err();
+    let text = err.to_string();
+    for forbidden in [
+        "top-secret-value",
+        "header-secret-value",
+        "body-sensitive-value",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "error leaked {forbidden}: {text}"
+        );
+    }
+    assert!(text.contains("HTTP status 500"), "missing status: {text}");
 }

@@ -71,3 +71,113 @@ pub async fn validate_runtime(config: &crate::config::Config) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::parser::jq::jq_parse_calls_on_thread;
+
+    fn test_config() -> Config {
+        Config::from_toml_str(
+            r#"
+            [service]
+            allow_all_desktop_ids = true
+            [ip]
+            source = "connection"
+            [[providers]]
+            name = "ichnaea"
+            profile = "ichnaea"
+            url = "http://127.0.0.1:1/ichnaea"
+            priority = 0
+            [[providers]]
+            name = "gmaps"
+            profile = "gmaps"
+            url = "http://127.0.0.1:1/gmaps"
+            priority = 1
+            [[providers]]
+            name = "jq"
+            parser = "jq"
+            filter = "."
+            url = "http://127.0.0.1:1/jq"
+            priority = 2
+            "#,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_parsers_reject_invalid_and_do_not_call_jq() {
+        let cfg = test_config();
+        let provider = |name: &str| cfg.providers.iter().find(|p| p.name == name).unwrap();
+        let ichnaea = provider("ichnaea");
+        let gmaps = provider("gmaps");
+        let jq_provider = provider("jq");
+
+        let before = jq_parse_calls_on_thread();
+        let body = br#"{"location":{"lat":12.3456,"lng":78.9012},"accuracy":1234}"#;
+        let parsed = parse_response(ichnaea, body, ParsedLocation::DEFAULT_ACCURACY)
+            .await
+            .unwrap();
+        assert!((parsed.latitude - 12.3456).abs() < 1e-9);
+        let parsed = parse_response(gmaps, body, ParsedLocation::DEFAULT_ACCURACY)
+            .await
+            .unwrap();
+        assert!((parsed.latitude - 12.3456).abs() < 1e-9);
+        assert_eq!(jq_parse_calls_on_thread(), before);
+
+        for provider in [ichnaea, gmaps] {
+            for body in [b"".as_slice(), b"not json".as_slice()] {
+                let err = parse_response(provider, body, ParsedLocation::DEFAULT_ACCURACY)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), "PARSE_ERROR");
+            }
+        }
+        assert_eq!(jq_parse_calls_on_thread(), before);
+
+        let parsed = parse_response(
+            jq_provider,
+            br#"{"lat":1.0,"lng":2.0}"#,
+            ParsedLocation::DEFAULT_ACCURACY,
+        )
+        .await
+        .unwrap();
+        assert_eq!(parsed.latitude, 1.0);
+        assert_eq!(parsed.longitude, 2.0);
+        assert_eq!(jq_parse_calls_on_thread(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_non_json_trailing_and_deep_json_before_jq() {
+        let cfg = test_config();
+        let jq_provider = cfg.providers.iter().find(|p| p.name == "jq").unwrap();
+        let deep = format!("{}0{}", "[".repeat(129), "]".repeat(129));
+        let invalid = [
+            Vec::new(),
+            b"not json".to_vec(),
+            br#"{"lat":1.0,"lng":2.0}{"x":1}"#.to_vec(),
+            deep.into_bytes(),
+        ];
+        for body in invalid {
+            let err = parse_response(jq_provider, &body, ParsedLocation::DEFAULT_ACCURACY)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                "PARSE_ERROR",
+                "body {:?}: {err}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let parsed = parse_response(
+            jq_provider,
+            br#"{"lat":1.0,"lng":2.0}"#,
+            ParsedLocation::DEFAULT_ACCURACY,
+        )
+        .await
+        .unwrap();
+        assert_eq!(parsed.latitude, 1.0);
+        assert_eq!(parsed.longitude, 2.0);
+    }
+}

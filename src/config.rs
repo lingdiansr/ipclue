@@ -897,4 +897,121 @@ gmaps = """#,
         assert_eq!(err.kind(), "CONFIG_INVALID");
         assert!(err.to_string().contains("unknown_field"));
     }
+
+    #[test]
+    fn rejects_invalid_family_missing_secret_and_conflicting_filter() {
+        let bad_preferred_family = r#"
+            [service]
+            allow_all_desktop_ids = true
+            [ip]
+            preferred_family = "ipv5"
+            [[providers]]
+            name = "x"
+            url = "https://example.test/"
+            profile = "gmaps"
+        "#;
+        let err = Config::from_toml_str(bad_preferred_family).unwrap_err();
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+
+        let bad_provider_family = r#"
+            [service]
+            allow_all_desktop_ids = true
+            [ip]
+            source = "connection"
+            [[providers]]
+            name = "x"
+            url = "https://example.test/"
+            profile = "ichnaea"
+            family = "ipv5"
+        "#;
+        let err = Config::from_toml_str(bad_provider_family).unwrap_err();
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+
+        let missing_secret = r#"
+            [service]
+            allow_all_desktop_ids = true
+            [ip]
+            source = "connection"
+            [[providers]]
+            name = "x"
+            url = "https://example.test/{missing}"
+            profile = "ichnaea"
+        "#;
+        let err = Config::from_toml_str(missing_secret).unwrap_err();
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+        assert!(
+            err.to_string().contains("unknown template variable"),
+            "{err}"
+        );
+
+        let conflicting_filter = r#"
+            [service]
+            allow_all_desktop_ids = true
+            [[providers]]
+            name = "x"
+            url = "https://example.test/"
+            parser = "jq"
+            filter = "."
+            filter_file = "/etc/ipclue/x.jq"
+        "#;
+        let err = Config::from_toml_str(conflicting_filter).unwrap_err();
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+        assert!(err.to_string().contains("mutually exclusive"), "{err}");
+    }
+
+    #[test]
+    fn profile_defaults_and_explicit_overrides() {
+        let cfg = Config::from_toml_str(
+            r#"
+            [service]
+            allow_all_desktop_ids = true
+            [[providers]]
+            name = "ichnaea-default"
+            profile = "ichnaea"
+            url = "https://example.test/ichnaea"
+        "#,
+        )
+        .unwrap();
+        let provider = &cfg.providers[0];
+        assert_eq!(provider.method, "POST");
+        assert_eq!(provider.body.as_deref(), Some("{\"considerIp\":true}"));
+        assert!(
+            provider
+                .headers
+                .iter()
+                .any(|(k, v)| k == "Content-Type" && v == "application/json")
+        );
+        assert_eq!(provider.parser.name(), "ichnaea");
+
+        let cfg = Config::from_toml_str(
+            r#"
+            [service]
+            allow_all_desktop_ids = true
+            [[providers]]
+            name = "gmaps-override"
+            profile = "gmaps"
+            url = "https://example.test/gmaps"
+            method = "GET"
+            body = "{\"x\":1}"
+            headers = { "Content-Type" = "text/plain" }
+        "#,
+        )
+        .unwrap();
+        let provider = &cfg.providers[0];
+        assert_eq!(provider.method, "GET");
+        assert_eq!(provider.body.as_deref(), Some("{\"x\":1}"));
+        assert!(
+            provider
+                .headers
+                .iter()
+                .any(|(k, v)| k == "Content-Type" && v == "text/plain")
+        );
+        assert!(
+            !provider
+                .headers
+                .iter()
+                .any(|(_, v)| v == "application/json")
+        );
+        assert_eq!(provider.parser.name(), "gmaps");
+    }
 }
