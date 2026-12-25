@@ -1,6 +1,9 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use futures_util::StreamExt;
 use zbus::connection::Builder;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::OwnedObjectPath;
@@ -12,6 +15,9 @@ use crate::parser;
 use crate::provider::ProviderEngine;
 use crate::types::ParsedLocation;
 
+mod agent;
+mod identity;
+
 const MANAGER_PATH: &str = "/org/freedesktop/GeoClue2/Manager";
 const BUS_NAME: &str = "org.freedesktop.GeoClue2";
 
@@ -20,11 +26,21 @@ struct ServiceInner {
     next_client: AtomicU32,
     next_location: AtomicU64,
     clients: Mutex<Vec<Arc<ClientInner>>>,
+    agents: Mutex<HashMap<u32, AgentRegistration>>,
+}
+
+#[derive(Clone)]
+struct AgentRegistration {
+    id: String,
+    unique_name: String,
 }
 
 struct ClientInner {
     id: u32,
     path: String,
+    owner: String,
+    owner_uid: u32,
+    xdg_id: Option<String>,
     state: Mutex<ClientState>,
     publish_lock: tokio::sync::Mutex<()>,
     engine: Arc<ProviderEngine>,
@@ -38,6 +54,7 @@ struct ClientState {
     time_threshold: u32,
     distance_threshold: u32,
     active: bool,
+    authorizing: bool,
     deleted: bool,
     generation: u64,
     location_path: OwnedObjectPath,
@@ -53,45 +70,97 @@ fn uid_allowed(allowed: &[u32], uid: u32) -> bool {
     allowed.is_empty() || allowed.contains(&uid)
 }
 
-async fn check_caller_uid(
-    service: &ServiceInner,
-    header: &zbus::message::Header<'_>,
+struct CallerIdentity {
+    unique_name: String,
+    uid: u32,
+    pid: Option<u32>,
+}
+
+async fn resolve_caller(
     conn: &Connection,
-) -> fdo::Result<()> {
-    let allowed_uids = &service.engine.config().service.allowed_uids;
-    if allowed_uids.is_empty() {
-        return Ok(());
-    }
+    header: &zbus::message::Header<'_>,
+) -> fdo::Result<CallerIdentity> {
     let sender: zbus::names::UniqueName<'_> = header
         .sender()
         .ok_or_else(|| fdo::Error::Failed("missing sender".into()))?
         .clone();
+    let unique_name = sender.to_string();
     let dbus = zbus::fdo::DBusProxy::new(conn)
         .await
         .map_err(|e| fdo::Error::Failed(format!("open D-Bus proxy: {e}")))?;
+    let bus_name = zbus::names::BusName::from(sender.clone());
     let uid = dbus
-        .get_connection_unix_user(zbus::names::BusName::from(sender))
+        .get_connection_unix_user(bus_name)
         .await
         .map_err(|e| fdo::Error::Failed(format!("resolve caller uid: {e}")))?;
-    if !uid_allowed(allowed_uids, uid) {
-        return Err(fdo::Error::AccessDenied(format!(
+    let pid = dbus
+        .get_connection_unix_process_id(zbus::names::BusName::from(sender))
+        .await
+        .ok();
+    Ok(CallerIdentity {
+        unique_name,
+        uid,
+        pid,
+    })
+}
+
+fn ensure_uid_allowed(service: &ServiceInner, uid: u32) -> fdo::Result<()> {
+    let allowed_uids = &service.engine.config().service.allowed_uids;
+    if uid_allowed(allowed_uids, uid) {
+        Ok(())
+    } else {
+        Err(fdo::Error::AccessDenied(format!(
             "caller UID {uid} is not allowed to use ipclue"
-        )));
+        )))
+    }
+}
+
+fn ensure_client_owner(client: &ClientInner, caller: &CallerIdentity) -> fdo::Result<()> {
+    if caller.unique_name != client.owner {
+        return Err(fdo::Error::AccessDenied(
+            "client is owned by another D-Bus peer".into(),
+        ));
     }
     Ok(())
 }
 
+fn effective_desktop_id(client: &ClientInner) -> String {
+    client
+        .xdg_id
+        .clone()
+        .unwrap_or_else(|| client.state.lock().unwrap().desktop_id.clone())
+}
+
+fn clear_authorizing_if_current(client: &ClientInner, token_generation: u64) {
+    let mut state = client.state.lock().unwrap();
+    if state.authorizing && state.generation == token_generation {
+        state.authorizing = false;
+    }
+}
+
 impl ClientInner {
-    fn new(id: u32, path: String, engine: Arc<ProviderEngine>, service: Arc<ServiceInner>) -> Self {
+    fn new(
+        id: u32,
+        path: String,
+        owner: String,
+        owner_uid: u32,
+        xdg_id: Option<String>,
+        engine: Arc<ProviderEngine>,
+        service: Arc<ServiceInner>,
+    ) -> Self {
         Self {
             id,
             path,
+            owner,
+            owner_uid,
+            xdg_id,
             state: Mutex::new(ClientState {
                 desktop_id: String::new(),
                 requested_accuracy_level: 2,
                 time_threshold: 0,
                 distance_threshold: 0,
                 active: false,
+                authorizing: false,
                 deleted: false,
                 generation: 0,
                 location_path: empty_path(),
@@ -103,17 +172,6 @@ impl ClientInner {
             service,
             stop: tokio::sync::Notify::new(),
         }
-    }
-
-    fn is_authorized(&self, desktop_id: &str) -> bool {
-        let service = &self.engine.config().service;
-        if service.allow_all_desktop_ids {
-            return true;
-        }
-        service
-            .allowed_desktop_ids
-            .iter()
-            .any(|allowed| allowed == desktop_id)
     }
 
     fn is_current(&self, generation: u64) -> bool {
@@ -134,6 +192,7 @@ impl ClientInner {
             }
             state.deleted |= deleted;
             state.active = false;
+            state.authorizing = false;
             state.generation += 1;
             state.location_path = empty_path();
             state.last_location = None;
@@ -158,6 +217,36 @@ impl ClientInner {
     }
 }
 
+async fn create_client_object(
+    service: &Arc<ServiceInner>,
+    caller: CallerIdentity,
+    object_server: &ObjectServer,
+) -> fdo::Result<OwnedObjectPath> {
+    let id = service.next_client.fetch_add(1, Ordering::SeqCst);
+    let path = format!("/org/freedesktop/GeoClue2/Client/{id}");
+    let xdg_id = caller.pid.and_then(identity::read_process_xdg_id);
+    let inner = Arc::new(ClientInner::new(
+        id,
+        path.clone(),
+        caller.unique_name,
+        caller.uid,
+        xdg_id,
+        service.engine.clone(),
+        service.clone(),
+    ));
+    object_server
+        .at(
+            path.as_str(),
+            ClientIface {
+                inner: inner.clone(),
+            },
+        )
+        .await
+        .map_err(|e| fdo::Error::Failed(format!("register client: {e}")))?;
+    service.clients.lock().unwrap().push(inner);
+    OwnedObjectPath::try_from(path.as_str()).map_err(|e| fdo::Error::Failed(e.to_string()))
+}
+
 #[derive(Clone)]
 struct ManagerIface {
     service: Arc<ServiceInner>,
@@ -168,27 +257,66 @@ impl ManagerIface {
     #[zbus(name = "GetClient")]
     async fn get_client(
         &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
         #[zbus(object_server)] object_server: &ObjectServer,
     ) -> fdo::Result<OwnedObjectPath> {
-        let id = self.service.next_client.fetch_add(1, Ordering::SeqCst);
-        let path = format!("/org/freedesktop/GeoClue2/Client/{id}");
-        let inner = Arc::new(ClientInner::new(
-            id,
-            path.clone(),
-            self.service.engine.clone(),
-            self.service.clone(),
-        ));
-        object_server
-            .at(
-                path.as_str(),
-                ClientIface {
-                    inner: inner.clone(),
-                },
-            )
+        let caller = resolve_caller(conn, &header).await?;
+        {
+            let clients = self.service.clients.lock().unwrap();
+            if let Some(client) = clients
+                .iter()
+                .find(|client| client.owner == caller.unique_name)
+            {
+                return OwnedObjectPath::try_from(client.path.as_str())
+                    .map_err(|e| fdo::Error::Failed(e.to_string()));
+            }
+        }
+        create_client_object(&self.service, caller, object_server).await
+    }
+
+    #[zbus(name = "CreateClient")]
+    async fn create_client(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(object_server)] object_server: &ObjectServer,
+    ) -> fdo::Result<OwnedObjectPath> {
+        let caller = resolve_caller(conn, &header).await?;
+        create_client_object(&self.service, caller, object_server).await
+    }
+
+    #[zbus(name = "AddAgent")]
+    async fn add_agent(
+        &self,
+        id: String,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+    ) -> fdo::Result<()> {
+        let caller = resolve_caller(conn, &header).await?;
+        ensure_uid_allowed(&self.service, caller.uid)?;
+        let allowed_ids = &self.service.engine.config().agent.allowed_ids;
+        if !allowed_ids.iter().any(|allowed| allowed == &id) {
+            return Err(fdo::Error::AccessDenied(format!(
+                "agent id {id:?} is not allowed"
+            )));
+        }
+        if caller.pid.and_then(identity::read_process_xdg_id).is_some() {
+            return Err(fdo::Error::AccessDenied(
+                "flatpak applications cannot register as agents".into(),
+            ));
+        }
+        agent::get_max_accuracy_level(conn, &caller.unique_name)
             .await
-            .map_err(|e| fdo::Error::Failed(format!("register client: {e}")))?;
-        self.service.clients.lock().unwrap().push(inner);
-        OwnedObjectPath::try_from(path.as_str()).map_err(|e| fdo::Error::Failed(e.to_string()))
+            .map_err(|err| fdo::Error::Failed(format!("agent {id:?} unavailable: {err}")))?;
+        self.service.agents.lock().unwrap().insert(
+            caller.uid,
+            AgentRegistration {
+                id,
+                unique_name: caller.unique_name,
+            },
+        );
+        Ok(())
     }
 
     #[zbus(name = "DeleteClient")]
@@ -198,7 +326,8 @@ impl ManagerIface {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &Connection,
     ) -> fdo::Result<()> {
-        check_caller_uid(&self.service, &header, conn).await?;
+        let caller = resolve_caller(conn, &header).await?;
+        ensure_uid_allowed(&self.service, caller.uid)?;
         let client = {
             let clients = self.service.clients.lock().unwrap();
             clients
@@ -207,8 +336,13 @@ impl ManagerIface {
                 .cloned()
                 .ok_or_else(|| fdo::Error::InvalidArgs("unknown client".into()))?
         };
+        ensure_client_owner(&client, &caller)?;
         client
             .shutdown(conn, true)
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        conn.object_server()
+            .remove::<ClientIface, _>(path.as_str())
             .await
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
         {
@@ -220,10 +354,6 @@ impl ManagerIface {
                 clients.remove(index);
             }
         }
-        conn.object_server()
-            .remove::<ClientIface, _>(path.as_str())
-            .await
-            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
         emit_manager_in_use_changed(&self.service, conn).await;
         Ok(())
     }
@@ -311,23 +441,131 @@ impl ClientIface {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &Connection,
     ) -> fdo::Result<()> {
-        check_caller_uid(&self.inner.service, &header, conn).await?;
-        let desktop_id = self.inner.state.lock().unwrap().desktop_id.clone();
-        if !self.inner.is_authorized(&desktop_id) {
+        let caller = resolve_caller(conn, &header).await?;
+        ensure_uid_allowed(&self.inner.service, caller.uid)?;
+        ensure_client_owner(&self.inner, &caller)?;
+        let desktop_id = effective_desktop_id(&self.inner);
+        if desktop_id.is_empty() {
+            return Err(fdo::Error::AccessDenied(
+                "'DesktopId' property must be set".into(),
+            ));
+        }
+        let config = self.inner.engine.config();
+        let registration;
+        let requested_accuracy_level;
+        let token_generation;
+        let trusted;
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.deleted {
+                return Err(fdo::Error::AccessDenied("client has been deleted".into()));
+            }
+            if state.active {
+                return Ok(());
+            }
+            if state.authorizing {
+                return Err(fdo::Error::AccessDenied(
+                    "an authorization request is already pending".into(),
+                ));
+            }
+            state.authorizing = true;
+            token_generation = state.generation;
+            requested_accuracy_level = state.requested_accuracy_level;
+            registration = self
+                .inner
+                .service
+                .agents
+                .lock()
+                .unwrap()
+                .get(&caller.uid)
+                .cloned();
+            trusted = config.service.allow_all_desktop_ids
+                || config
+                    .service
+                    .allowed_desktop_ids
+                    .iter()
+                    .any(|allowed| allowed == &desktop_id);
+        }
+
+        if let Some(reg) = registration {
+            let max_raw = match agent::get_max_accuracy_level(conn, &reg.unique_name).await {
+                Ok(level) => level,
+                Err(err) => {
+                    clear_authorizing_if_current(&self.inner, token_generation);
+                    return Err(fdo::Error::Failed(format!(
+                        "query agent MaxAccuracyLevel: {err}"
+                    )));
+                }
+            };
+            let max = max_raw.min(5);
+            if max == 0 {
+                clear_authorizing_if_current(&self.inner, token_generation);
+                return Err(fdo::Error::AccessDenied(format!(
+                    "geolocation disabled by agent for UID {}",
+                    self.inner.owner_uid
+                )));
+            }
+            let cap = max.clamp(1, 2);
+            let requested = requested_accuracy_level.clamp(1, cap);
+            if !trusted {
+                let timeout = Duration::from_secs(config.agent.authorize_timeout_secs);
+                let (authorized, allowed_raw) = match agent::authorize_app(
+                    conn,
+                    &reg.unique_name,
+                    &desktop_id,
+                    requested,
+                    timeout,
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(agent::AgentCallError::Timeout) => {
+                        clear_authorizing_if_current(&self.inner, token_generation);
+                        return Err(fdo::Error::Failed("agent authorization timed out".into()));
+                    }
+                    Err(agent::AgentCallError::Dbus(err)) => {
+                        clear_authorizing_if_current(&self.inner, token_generation);
+                        return Err(fdo::Error::Failed(format!(
+                            "agent authorization failed: {err}"
+                        )));
+                    }
+                };
+                if !authorized {
+                    clear_authorizing_if_current(&self.inner, token_generation);
+                    return Err(fdo::Error::AccessDenied(format!(
+                        "agent rejected desktop_id {desktop_id:?} for UID {}",
+                        self.inner.owner_uid
+                    )));
+                }
+                let allowed = allowed_raw.min(max).min(2);
+                if allowed == 0 {
+                    clear_authorizing_if_current(&self.inner, token_generation);
+                    return Err(fdo::Error::AccessDenied(format!(
+                        "agent rejected desktop_id {desktop_id:?} for UID {} (allowed accuracy level 0)",
+                        self.inner.owner_uid
+                    )));
+                }
+            }
+        } else if !trusted {
+            clear_authorizing_if_current(&self.inner, token_generation);
             return Err(fdo::Error::AccessDenied(format!(
                 "desktop_id {desktop_id:?} is not allowed to use ipclue"
             )));
         }
+
         let generation = {
             let _publish_guard = self.inner.publish_lock.lock().await;
-            {
-                let state = self.inner.state.lock().unwrap();
-                if state.deleted {
-                    return Err(fdo::Error::AccessDenied("client has been deleted".into()));
-                }
-            }
             let generation = {
                 let mut state = self.inner.state.lock().unwrap();
+                if state.deleted || !state.authorizing || state.generation != token_generation {
+                    if state.authorizing && state.generation == token_generation {
+                        state.authorizing = false;
+                    }
+                    return Err(fdo::Error::AccessDenied(
+                        "authorization cancelled by Stop or DeleteClient".into(),
+                    ));
+                }
+                state.authorizing = false;
                 state.active = true;
                 state.generation += 1;
                 state.generation
@@ -358,7 +596,9 @@ impl ClientIface {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &Connection,
     ) -> fdo::Result<()> {
-        check_caller_uid(&self.inner.service, &header, conn).await?;
+        let caller = resolve_caller(conn, &header).await?;
+        ensure_uid_allowed(&self.inner.service, caller.uid)?;
+        ensure_client_owner(&self.inner, &caller)?;
         self.inner
             .shutdown(conn, false)
             .await
@@ -565,6 +805,78 @@ async fn publish_location(
     Ok(())
 }
 
+async fn cleanup_vanished_peer(service: &Arc<ServiceInner>, conn: &Connection, unique_name: &str) {
+    let owned: Vec<Arc<ClientInner>> = {
+        let clients = service.clients.lock().unwrap();
+        clients
+            .iter()
+            .filter(|client| client.owner == unique_name)
+            .cloned()
+            .collect()
+    };
+    for client in owned {
+        let _ = client.shutdown(conn, true).await;
+        let _ = conn
+            .object_server()
+            .remove::<ClientIface, _>(client.path.as_str())
+            .await;
+        let mut clients = service.clients.lock().unwrap();
+        if let Some(index) = clients.iter().position(|c| c.path == client.path) {
+            clients.remove(index);
+        }
+    }
+    {
+        let mut agents = service.agents.lock().unwrap();
+        let removed_ids: Vec<String> = agents
+            .iter()
+            .filter(|(_, reg)| reg.unique_name == unique_name)
+            .map(|(_, reg)| reg.id.clone())
+            .collect();
+        if !removed_ids.is_empty() {
+            agents.retain(|_, reg| reg.unique_name != unique_name);
+            eprintln!(
+                "ipclue: unregistered agent(s) {removed_ids:?} for vanished peer {unique_name}"
+            );
+        }
+    }
+    emit_manager_in_use_changed(service, conn).await;
+}
+
+async fn watch_peer_vanished(conn: Connection, service: Arc<ServiceInner>) {
+    let dbus = match zbus::fdo::DBusProxy::new(&conn).await {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            eprintln!("ipclue: peer watcher failed to open D-Bus proxy: {err}");
+            return;
+        }
+    };
+    let mut stream = match dbus.receive_name_owner_changed().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            eprintln!("ipclue: peer watcher failed to subscribe NameOwnerChanged: {err}");
+            return;
+        }
+    };
+    while let Some(message) = stream.next().await {
+        let Ok(args) = message.args() else {
+            continue;
+        };
+        let Some(old_owner) = args.old_owner().as_ref() else {
+            continue;
+        };
+        if args.new_owner().as_ref().is_some() {
+            continue;
+        }
+        let name = args.name().to_string();
+        let old_owner = old_owner.to_string();
+        if name != old_owner {
+            continue;
+        }
+        cleanup_vanished_peer(&service, &conn, &old_owner).await;
+    }
+    eprintln!("ipclue: peer watcher stopped: NameOwnerChanged stream ended");
+}
+
 pub async fn run_service(config: Config, use_session_bus: bool) -> Result<()> {
     parser::validate_runtime(&config).await?;
     let engine = Arc::new(ProviderEngine::new(config));
@@ -573,6 +885,7 @@ pub async fn run_service(config: Config, use_session_bus: bool) -> Result<()> {
         next_client: AtomicU32::new(0),
         next_location: AtomicU64::new(0),
         clients: Mutex::new(Vec::new()),
+        agents: Mutex::new(HashMap::new()),
     });
 
     let builder = if use_session_bus {
@@ -593,7 +906,7 @@ pub async fn run_service(config: Config, use_session_bus: bool) -> Result<()> {
         .build()
         .await
         .map_err(|e| Error::Io(format!("start D-Bus service: {e}")))?;
-    let _ = &connection;
+    tokio::spawn(watch_peer_vanished(connection.clone(), service.clone()));
 
     wait_for_shutdown().await
 }

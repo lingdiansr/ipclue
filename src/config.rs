@@ -19,13 +19,21 @@ const DEFAULT_MAX_STALE_SECS: u64 = 3_600;
 const DEFAULT_REFRESH_SECS: u64 = 600;
 const DEFAULT_EGRESS_TIMEOUT_MS: u64 = 3_000;
 const DEFAULT_EGRESS_CACHE_TTL_SECS: u64 = 3_600;
+const DEFAULT_AGENT_AUTHORIZE_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub service: ServiceConfig,
+    pub agent: AgentConfig,
     pub ip: IpConfig,
     pub providers: Vec<ProviderConfig>,
     pub secrets: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub allowed_ids: Vec<String>,
+    pub authorize_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +141,8 @@ struct RawConfig {
     #[serde(default)]
     service: RawService,
     #[serde(default)]
+    agent: RawAgent,
+    #[serde(default)]
     ip: RawIp,
     #[serde(default)]
     secrets: HashMap<String, String>,
@@ -160,6 +170,22 @@ impl Default for RawService {
             default_accuracy: DEFAULT_ACCURACY,
             max_stale_secs: DEFAULT_MAX_STALE_SECS,
             refetch_interval_secs: DEFAULT_REFRESH_SECS,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawAgent {
+    allowed_ids: Vec<String>,
+    authorize_timeout_secs: u64,
+}
+
+impl Default for RawAgent {
+    fn default() -> Self {
+        Self {
+            allowed_ids: Vec::new(),
+            authorize_timeout_secs: DEFAULT_AGENT_AUTHORIZE_TIMEOUT_SECS,
         }
     }
 }
@@ -289,9 +315,22 @@ impl RawConfig {
                 "ip.egress.timeout_ms must be greater than 0".to_string(),
             ));
         }
-        if !self.service.allow_all_desktop_ids && self.service.allowed_desktop_ids.is_empty() {
+        if self.agent.authorize_timeout_secs == 0 {
             return Err(Error::Config(
-                "service.allowed_desktop_ids is empty and allow_all_desktop_ids is false; no client can start"
+                "agent.authorize_timeout_secs must be greater than 0".to_string(),
+            ));
+        }
+        if self.agent.allowed_ids.iter().any(|id| id.trim().is_empty()) {
+            return Err(Error::Config(
+                "agent.allowed_ids entries must not be empty".to_string(),
+            ));
+        }
+        if !self.service.allow_all_desktop_ids
+            && self.service.allowed_desktop_ids.is_empty()
+            && self.agent.allowed_ids.is_empty()
+        {
+            return Err(Error::Config(
+                "service.allowed_desktop_ids is empty, agent.allowed_ids is empty and allow_all_desktop_ids is false; no client can start"
                     .to_string(),
             ));
         }
@@ -324,6 +363,10 @@ impl RawConfig {
                 default_accuracy: self.service.default_accuracy,
                 max_stale_secs: self.service.max_stale_secs,
                 refetch_interval_secs: self.service.refetch_interval_secs,
+            },
+            agent: AgentConfig {
+                allowed_ids: self.agent.allowed_ids,
+                authorize_timeout_secs: self.agent.authorize_timeout_secs,
             },
             ip: IpConfig {
                 source: self.ip.source,
@@ -803,6 +846,68 @@ gmaps = """#,
         "#;
         let err = Config::from_toml_str(toml).unwrap_err();
         assert!(err.to_string().contains("absolute path"), "{err}");
+    }
+
+    #[test]
+    fn parses_agent_config_and_defaults() {
+        let cfg = Config::from_toml_str(VALID).unwrap();
+        assert!(cfg.agent.allowed_ids.is_empty());
+        assert_eq!(cfg.agent.authorize_timeout_secs, 60);
+
+        let toml = r#"
+            [service]
+            allowed_desktop_ids = []
+            [agent]
+            allowed_ids = ["geoclue-demo-agent"]
+            authorize_timeout_secs = 60
+            [[providers]]
+            name = "x"
+            url = "https://example.test/"
+            profile = "gmaps"
+        "#;
+        let cfg = Config::from_toml_str(toml).unwrap();
+        assert_eq!(cfg.agent.allowed_ids, vec!["geoclue-demo-agent"]);
+        assert_eq!(cfg.agent.authorize_timeout_secs, 60);
+        assert!(cfg.service.allowed_desktop_ids.is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_agent_config() {
+        let base = r#"
+            [service]
+            allowed_desktop_ids = ["dms"]
+            [[providers]]
+            name = "x"
+            url = "https://example.test/"
+            profile = "gmaps"
+        "#;
+
+        let zero_timeout = format!("{base}\n[agent]\nauthorize_timeout_secs = 0");
+        let err = Config::from_toml_str(&zero_timeout).unwrap_err();
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+        assert!(
+            err.to_string().contains("agent.authorize_timeout_secs"),
+            "{err}"
+        );
+
+        let empty_id = format!("{base}\n[agent]\nallowed_ids = [\"  \"]");
+        let err = Config::from_toml_str(&empty_id).unwrap_err();
+        assert!(err.to_string().contains("agent.allowed_ids"), "{err}");
+
+        let no_start = r#"
+            [service]
+            allowed_desktop_ids = []
+            [[providers]]
+            name = "x"
+            url = "https://example.test/"
+            profile = "gmaps"
+        "#;
+        let err = Config::from_toml_str(no_start).unwrap_err();
+        assert!(
+            err.to_string().contains("service.allowed_desktop_ids"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("agent.allowed_ids"), "{err}");
     }
 
     #[test]

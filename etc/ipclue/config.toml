@@ -1,11 +1,15 @@
 # Example ipclue configuration. Install to /etc/ipclue/config.toml.
 
 [service]
-allowed_desktop_ids = ["dms"]
+allowed_desktop_ids = ["dms", "xdg-desktop-portal"]
 allow_all_desktop_ids = false
 default_accuracy = 25000
 max_stale_secs = 3600
 refetch_interval_secs = 600
+
+[agent]
+allowed_ids = ["geoclue-demo-agent"]
+authorize_timeout_secs = 60
 
 [ip]
 source = "local"
