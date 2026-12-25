@@ -4,7 +4,7 @@
 
 ## 状态
 
-当前为 **v0.3.0（已实现）**：`ichnaea` / `gmaps` / 外部 `jq` 解析、任意 JSON API 配置、IP 选择（egress/connection，默认 egress 且本机公网地址优先）、拆分后的 `egress_ip_family`（获取出口 IP 地址）与 `geolocation_family`（获取 IP 地理位置）、HTTP provider 回退与缓存、GeoClue2 `Manager` / `Client` / `Location` D-Bus 服务、`GetClient` 按 peer 复用与 `CreateClient`/`DeleteClient`、peer 断连回收、`AddAgent` 与 `AuthorizeApp`/`MaxAccuracyLevel` 授权、`xdg-desktop-portal` 兼容（Flatpak 应用经 portal 使用位置，直连系统总线时按 cgroup 解析应用 ID）、systemd 与 D-Bus 配置示例。
+当前为 **v0.3.1（已实现）**：`ichnaea` / `gmaps` / 外部 `jq` 解析、任意 JSON API 配置、内置 provider 预设（ipinfo/beacondb/positon/reallyfreegeoip/gmaps/ip-api-com，随包分发）、IP 选择（egress/connection，默认 egress 且本机公网地址优先）、拆分后的 `egress_ip_family`（获取出口 IP 地址）与 `geolocation_family`（获取 IP 地理位置）、HTTP provider 回退与缓存、GeoClue2 `Manager` / `Client` / `Location` D-Bus 服务、`GetClient` 按 peer 复用与 `CreateClient`/`DeleteClient`、peer 断连回收、`AddAgent` 与 `AuthorizeApp`/`MaxAccuracyLevel` 授权、`xdg-desktop-portal` 兼容（Flatpak 应用经 portal 使用位置，直连系统总线时按 cgroup 解析应用 ID）、systemd 与 D-Bus 配置示例。
 
 行为契约以本文和 [设计文档](docs/design.md) 为准。
 
