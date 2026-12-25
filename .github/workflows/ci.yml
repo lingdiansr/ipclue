@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: fmt / clippy / test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt, clippy
+      - name: Install jq >= 1.8.2 and dbus-run-session
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y dbus
+          cd /tmp
+          curl -fsSL --retry 3 -o jq-linux-amd64 \
+            https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64
+          curl -fsSL --retry 3 -o jq.sha256 \
+            https://github.com/jqlang/jq/releases/download/jq-1.8.2/sha256sum.txt
+          grep ' jq-linux-amd64$' jq.sha256 | sha256sum -c -
+          # ipclue clears the jq child environment to PATH=/usr/bin:/bin.
+          sudo install -m755 jq-linux-amd64 /usr/bin/jq
+          jq --version
+          command -v dbus-run-session
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Validate example config
+        run: ./target/release/ipclue --config etc/ipclue/config.toml --validate-only

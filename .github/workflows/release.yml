@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt, clippy
+      - name: Install jq >= 1.8.2 and dbus-run-session
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y dbus
+          cd /tmp
+          curl -fsSL --retry 3 -o jq-linux-amd64 \
+            https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64
+          curl -fsSL --retry 3 -o jq.sha256 \
+            https://github.com/jqlang/jq/releases/download/jq-1.8.2/sha256sum.txt
+          grep ' jq-linux-amd64$' jq.sha256 | sha256sum -c -
+          sudo install -m755 jq-linux-amd64 /usr/bin/jq
+          jq --version
+          command -v dbus-run-session
+      - name: Test
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          name="ipclue-${version}-x86_64-linux"
+          archive="${name}.tar.gz"
+          mkdir -p "dist/${name}"
+          install -Dm755 target/release/ipclue "dist/${name}/bin/ipclue"
+          install -Dm644 etc/ipclue/config.toml "dist/${name}/etc/ipclue/config.toml"
+          install -Dm644 etc/systemd/ipclue.service "dist/${name}/etc/systemd/ipclue.service"
+          install -Dm644 dbus/org.freedesktop.GeoClue2.conf "dist/${name}/dbus/org.freedesktop.GeoClue2.conf"
+          install -Dm644 dbus/org.freedesktop.GeoClue2.service "dist/${name}/dbus/org.freedesktop.GeoClue2.service"
+          install -m644 README.md LICENSE docs/design.md "dist/${name}/"
+          tar -C dist -czf "dist/${archive}" "${name}"
+          (cd dist && sha256sum "${archive}" > "${archive}.sha256")
+          ls -lh dist/
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/ipclue-*-x86_64-linux.tar.gz
+            dist/ipclue-*-x86_64-linux.tar.gz.sha256

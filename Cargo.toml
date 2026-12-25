@@ -3,7 +3,7 @@ name = "ipclue"
 version = "0.1.0"
 edition = "2024"
 description = "GeoClue2-compatible IP location service with configurable HTTP providers"
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "ipclue"

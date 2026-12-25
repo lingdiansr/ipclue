@@ -212,3 +212,7 @@ ipclue/
 4. **完整接入**：Agent 授权、portal/Flatpak 兼容、WASM/外部插件（按需）。
 
 详见 [设计文档](docs/design.md)。
+
+## 许可证
+
+GPL-3.0-or-later，见 [LICENSE](LICENSE)。
