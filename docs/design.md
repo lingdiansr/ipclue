@@ -104,7 +104,7 @@ authorize_timeout_secs = 60           # > 0；约束 AuthorizeApp 调用等待�
 
 ```toml
 [ip]
-source = "local"          # local | egress | connection
+source = "egress"         # egress（默认）| connection
 preferred_family = "ipv6" # ipv4 | ipv6 | auto
 allow_private = false
 ignored_interfaces = ["lo", "tailscale*", "tun*", "docker*", "veth*"]
@@ -118,8 +118,7 @@ endpoints_v6 = ["https://api6.ipify.org"]
 
 `source` 决定 provider 的 `{ip}` 如何解析：
 
-- `local`：枚举本机接口地址，过滤 loopback、link-local、多播/未指定、私网/ULA、CGNAT（`100.64.0.0/10`）、及 `ignored_interfaces` 匹配的接口；按 `preferred_family` 选目标协议族，再按接口名排序取第一个。没有可用地址时尝试下一个协议族，仍无则报 `IP_SOURCE_UNAVAILABLE`。
-- `egress`：按 `preferred_family` 请求对应的 endpoint（IPv4 endpoint 必须只能经 IPv4，IPv6 endpoint 必须只能经 IPv6），从响应文本或 JSON 中解析 IP，校验后缓存 `cache_ttl` 秒。探测失败按 provider 失败处理，不返回除 `EGRESS_UNAVAILABLE` 外的任意内容。
+- `egress`（默认）：解析 `{ip}` 时优先按 provider `family`/`preferred_family` 与 `ignored_interfaces` 从本机接口选择符合条件的公网地址（私网、CGNAT、ULA、link-local、loopback、多播及文档/特殊保留段均排除；`allow_private` 不影响本机公网快捷路径）；找到即直接使用，不访问 egress endpoint、不写探测缓存。找不到时再按 `family` 请求对应 endpoint（IPv4 endpoint 必须只能经 IPv4，IPv6 endpoint 必须只能经 IPv6；`auto` 先 IPv4 后 IPv6），从响应文本或 JSON 中解析 IP，按 `allow_private` 校验后缓存 `cache_ttl` 秒；端点顺序尝试与失败回退、single-flight 保持现有行为。探测失败按 provider 失败处理，不返回除 `IP_SOURCE_UNAVAILABLE` 外的任意内容。
 - `connection`：不解析 `{ip}`；请求 URL 中不得出现 `{ip}`，定位结果由目标 API 根据连接源地址推断。`family` 仍用于控制出站协议族。
 
 ### 3.3 Provider 定义
@@ -133,7 +132,7 @@ method = "GET"                        # GET | POST
 headers = { "Accept" = "application/json" }
 body = ""                             # POST body 模板，支持 {ip} 与 secrets
 family = "ipv6"                       # auto | ipv4 | ipv6；覆盖 [ip].preferred_family
-source = "local"                      # 覆盖 [ip].source；connection 时 URL 不得含 {ip}
+source = "egress"                     # 覆盖 [ip].source（egress | connection）；connection 时 URL 不得含 {ip}
 timeout_ms = 5000
 max_body_bytes = 262144
 max_redirects = 2
@@ -263,7 +262,7 @@ gmaps = "…"
 
 - `CONFIG_INVALID`：启动失败，字段路径 + 原因。
 - `NOT_AUTHORIZED`（对外映射为 D-Bus `AccessDenied`）：调用者 UID 不在 `allowed_uids`、`desktop_id` 不允许或客户端已删除。
-- `IP_SOURCE_UNAVAILABLE`：`local`/`egress` 选不到合法地址。
+- `IP_SOURCE_UNAVAILABLE`：无可用本机公网地址且 egress 探测失败。
 - `HTTP_ERROR`：连接失败、TLS、超时、非 2xx、重定向超限。
 - `RESPONSE_TOO_LARGE`、`PARSE_ERROR`、`OUTPUT_INVALID`、`PROVIDER_API_ERROR`（Ichnaea/gmaps 错误对象）。
 - `PROVIDER_TIMEOUT`：`jq` 执行超时或资源超限。
@@ -314,7 +313,7 @@ WantedBy=multi-user.target
 - 原生 `ichnaea`/`gmaps` 解析器：标准响应、缺少 `accuracy`、额外字段、错误对象（`{"error":{...}}`）、缺失 `location`、非数字/越界/空响应；确认不会启动 jq 子进程。
 - `jq` 解析器（外部 `jq`）：ipinfo `loc` split/tonumber、vore 字符串坐标、gmaps/ipwho.is 样例；缺字段、非数字、越界、空响应、非 JSON、尾部拼接多 JSON、超深 JSON、多输出/非对象输出。
 - profile 覆盖：`ichnaea`/`gmaps` 默认 `POST`、body、`Content-Type`；显式字段覆盖默认值；profile/parser 冲突拒绝。
-- IP 选择：接口过滤（loopback、私网、CGNAT、ULA、ignored pattern）、协议族优先与回退；egress 探测 IPv4/IPv6 endpoint 强制族。
+- IP 选择：本机公网快捷路径（私网、CGNAT、ULA、loopback、特殊保留地址与 ignored pattern 排除，协议族不跨族回退）；协议族优先与回退；egress 探测 IPv4/IPv6 endpoint 强制族。
 - 缓存：TTL、负缓存、provider 回退、single-flight、stale 上限。
 - 校验与错误分类：每个错误分支有确定结果。
 
@@ -342,7 +341,7 @@ WantedBy=multi-user.target
 
 1. 停用原 `geoclue.service`，启动 `ipclue.service`。
 2. 配置 provider：
-   - `ipinfo`，`source = "local"` 或 `"connection"`，`family = "ipv6"`；
+   - `ipinfo`，`source = "egress"`（或 `"connection"`），`family = "ipv6"`；
    - 解析 `.loc` 得到示例城市大学坐标。
 3. 用原版 DMS 验证 `location.getState` 返回正确经纬度，日志无 QML/服务错误。
 4. 用 IPv4/IPv6 切换、清空/无效响应和不可达 provider 验证回退与缓存行为。

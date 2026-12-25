@@ -27,37 +27,33 @@ pub fn list_local_addresses() -> Result<Vec<LocalAddress>> {
     Ok(out)
 }
 
-pub fn select_local_address(
+pub fn select_public_local_address(
     addresses: &[LocalAddress],
-    preferred_family: Family,
-    allow_private: bool,
+    family: Family,
     ignored_interfaces: &[String],
-) -> Result<IpAddr> {
-    let order = match preferred_family {
-        Family::Ipv4 => [Family::Ipv4, Family::Ipv6],
-        Family::Ipv6 => [Family::Ipv6, Family::Ipv4],
-        Family::Auto => [Family::Ipv4, Family::Ipv6],
+) -> Option<IpAddr> {
+    let order: &[Family] = match family {
+        Family::Ipv4 => &[Family::Ipv4],
+        Family::Ipv6 => &[Family::Ipv6],
+        Family::Auto => &[Family::Ipv4, Family::Ipv6],
     };
-    for family in order {
+    for &family in order {
         let candidate = addresses
             .iter()
             .filter(|entry| !interface_ignored(&entry.interface, ignored_interfaces))
             .filter(|entry| family.matches(&entry.addr))
-            .filter(|entry| usable_address(&entry.addr, allow_private))
+            .filter(|entry| usable_address(&entry.addr, false))
             .min_by(|a, b| {
                 a.interface
                     .cmp(&b.interface)
                     .then_with(|| a.addr.cmp(&b.addr))
             })
             .map(|entry| entry.addr);
-        if let Some(addr) = candidate {
-            return Ok(addr);
+        if candidate.is_some() {
+            return candidate;
         }
     }
-    Err(Error::IpSource(format!(
-        "no usable {} address on local interfaces",
-        preferred_family.as_str()
-    )))
+    None
 }
 
 pub fn usable_address(addr: &IpAddr, allow_private: bool) -> bool {
@@ -187,39 +183,59 @@ mod tests {
     }
 
     #[test]
-    fn filters_private_loopback_cgnat_and_ignored_interfaces() {
+    fn selects_public_local_address_by_family_and_ignored_interfaces() {
         let addrs = vec![
             addr("lo", "127.0.0.1"),
             addr("wlan0", "192.168.31.114"),
-            addr("enp2s0", "172.31.71.128"),
-            addr("eth0", "100.64.1.2"),
-            addr("tailscale0", "100.100.1.2"),
-            addr("enp2s0", "2001:4860:4860::8888"),
-            addr("tun0", "2001:db8::1"),
+            addr("eth1", "8.8.8.8"),
+            addr("tun0", "2001:4860:4860::8888"),
+            addr("tailscale0", "100.64.1.2"),
+            addr("enp2s0", "2001:db8::1"),
         ];
         let ignored = vec![
             "lo".to_string(),
             "tailscale*".to_string(),
             "tun*".to_string(),
         ];
+        let v4: IpAddr = "8.8.8.8".parse().unwrap();
+        let v6: IpAddr = "2001:4860:4860::8888".parse().unwrap();
         assert_eq!(
-            select_local_address(&addrs, Family::Ipv6, false, &ignored).unwrap(),
-            "2001:4860:4860::8888".parse::<IpAddr>().unwrap()
-        );
-        // Family::Ipv4 prefers IPv4 but falls back to IPv6 when no usable v4 exists.
-        assert_eq!(
-            select_local_address(&addrs, Family::Ipv4, false, &ignored).unwrap(),
-            "2001:4860:4860::8888".parse::<IpAddr>().unwrap()
+            select_public_local_address(&addrs, Family::Ipv4, &ignored),
+            Some(v4)
         );
         assert_eq!(
-            select_local_address(&addrs, Family::Auto, false, &ignored).unwrap(),
-            "2001:4860:4860::8888".parse::<IpAddr>().unwrap()
+            select_public_local_address(&addrs, Family::Ipv6, &ignored),
+            None
         );
-        // allow_private lets private IPv4 win in auto mode; enp2s0 sorts
-        // before eth0 by interface name.
         assert_eq!(
-            select_local_address(&addrs, Family::Auto, true, &ignored).unwrap(),
-            "172.31.71.128".parse::<IpAddr>().unwrap()
+            select_public_local_address(&addrs, Family::Auto, &ignored),
+            Some(v4)
+        );
+
+        let ignored_without_tun = vec!["lo".to_string(), "tailscale*".to_string()];
+        assert_eq!(
+            select_public_local_address(&addrs, Family::Ipv6, &ignored_without_tun),
+            Some(v6)
+        );
+        assert_eq!(
+            select_public_local_address(&addrs, Family::Auto, &ignored_without_tun),
+            Some(v4)
+        );
+
+        let all_ignored = vec!["*".to_string()];
+        assert_eq!(
+            select_public_local_address(&addrs, Family::Auto, &all_ignored),
+            None
+        );
+        let private_or_special = vec![
+            addr("lo", "127.0.0.1"),
+            addr("wlan0", "192.168.31.114"),
+            addr("tailscale0", "100.64.1.2"),
+            addr("enp2s0", "2001:db8::1"),
+        ];
+        assert_eq!(
+            select_public_local_address(&private_or_special, Family::Auto, &ignored),
+            None
         );
     }
 

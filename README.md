@@ -4,7 +4,7 @@
 
 ## 状态
 
-当前为 **v0.2.0（已实现）**：`ichnaea` / `gmaps` / 外部 `jq` 解析、任意 JSON API 配置、IP 选择（local/egress/connection）、HTTP provider 回退与缓存、GeoClue2 `Manager` / `Client` / `Location` D-Bus 服务、`GetClient` 按 peer 复用与 `CreateClient`/`DeleteClient`、peer 断连回收、`AddAgent` 与 `AuthorizeApp`/`MaxAccuracyLevel` 授权、`xdg-desktop-portal` 兼容（Flatpak 应用经 portal 使用位置，直连系统总线时按 cgroup 解析应用 ID）、systemd 与 D-Bus 配置示例。
+当前为 **v0.2.0（已实现）**：`ichnaea` / `gmaps` / 外部 `jq` 解析、任意 JSON API 配置、IP 选择（egress/connection）、HTTP provider 回退与缓存、GeoClue2 `Manager` / `Client` / `Location` D-Bus 服务、`GetClient` 按 peer 复用与 `CreateClient`/`DeleteClient`、peer 断连回收、`AddAgent` 与 `AuthorizeApp`/`MaxAccuracyLevel` 授权、`xdg-desktop-portal` 兼容（Flatpak 应用经 portal 使用位置，直连系统总线时按 cgroup 解析应用 ID）、systemd 与 D-Bus 配置示例。
 
 行为契约以本文和 [设计文档](docs/design.md) 为准。
 
@@ -18,7 +18,7 @@
   - Rust 原生支持 Ichnaea URL（GeoClue2 的 `[ip] url` 响应格式）和 Google gmaps 响应格式，无需再写 jq；
   - 其他任意 JSON API 通过 `parser = "jq"` 表达式解析（使用外部 `jq ≥ 1.8.2`）；不维护额外的 JSON/正则解析器；
   - 支持 provider 优先级回退、缓存和负缓存。
-- 明确区分“要查询的 IP”与“请求 API 的出口”：支持 IPv4/IPv6 协议族选择、连接源、公网出口探测和本机接口地址四类来源。
+- 明确区分“要查询的 IP”与“请求 API 的出口”：支持 IPv4/IPv6 协议族选择、公网出口（默认：本机公网地址优先，否则探测 egress endpoint）和连接源两类来源。
 - 安全默认：配置由 root 管理；`jq` 表达式不作为可信代码在核心服务进程中运行；所有响应都做长度、时长和数值校验。
 - 不依赖 GeoClue 内部改动，不修改 GeoClue 源码。
 
@@ -35,8 +35,7 @@ org.freedesktop.GeoClue2 D-Bus 服务（Rust + zbus）
 ├── 客户端开始/停止、阈值与 LocationUpdated 推送
 ├── IP 选择层
 │   ├── connection：使用请求连接源地址，支持强制 ipv4/ipv6
-│   ├── egress：探测本机公网 IPv4/IPv6 出口
-│   └── local：筛选本机接口的全局单播地址
+│   └── egress（默认）：优先用本机公网接口地址，否则探测本机公网 IPv4/IPv6 出口
 ├── Provider 流水线
 │   ├── HTTP 请求（reqwest + rustls）
 │   ├── 解析器：ichnaea / gmaps / jq（外部 jq）
@@ -94,6 +93,7 @@ allowed_ids = ["geoclue-demo-agent"]  # 允许通过 AddAgent 注册的 agent id
 authorize_timeout_secs = 60
 
 [ip]
+source = "egress"           # egress（默认）| connection
 preferred_family = "ipv6"   # ipv4 | ipv6 | auto
 allow_private = false
 
@@ -190,7 +190,7 @@ ipclue/
 │   ├── lib.rs
 │   ├── config.rs          # TOML 配置、profile、模板校验、订阅优先级
 │   ├── template.rs        # {ip}/{family}/secrets 模板
-│   ├── ip_source.rs       # local/egress IP 选择与接口过滤
+│   ├── ip_source.rs       # egress 本机公网地址选择与接口过滤
 │   ├── net.rs             # 强制协议族的 HTTP client/DNS resolver
 │   ├── types.rs / error.rs
 │   ├── dbus/mod.rs        # Manager/Client/Location 对象与生命周期、Agent 授权

@@ -356,6 +356,7 @@ async fn skips_mismatched_egress_endpoint_and_uses_next() {
         [ip]
         source = "egress"
         allow_private = false
+        ignored_interfaces = ["*"]
         [ip.egress]
         timeout_ms = 2000
         endpoints_v4 = ["http://[::1]:1/", "http://127.0.0.1:{port}/"]
@@ -420,6 +421,7 @@ async fn redacts_egress_endpoint_credentials_in_errors() {
         [ip]
         source = "egress"
         allow_private = false
+        ignored_interfaces = ["*"]
         [ip.egress]
         timeout_ms = 2000
         endpoints_v4 = ["http://127.0.0.1:{port}/?key=leak-me"]

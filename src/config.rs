@@ -194,7 +194,7 @@ struct RawIp {
 impl Default for RawIp {
     fn default() -> Self {
         Self {
-            source: IpSource::Local,
+            source: IpSource::Egress,
             preferred_family: Family::Auto,
             allow_private: false,
             ignored_interfaces: vec![
@@ -642,7 +642,7 @@ mod tests {
         refetch_interval_secs = 300
 
         [ip]
-        source = "local"
+        source = "egress"
         preferred_family = "ipv6"
         ignored_interfaces = ["lo", "tun*"]
 
@@ -674,6 +674,7 @@ mod tests {
         let cfg = Config::from_toml_str(VALID).unwrap();
         assert_eq!(cfg.service.allowed_desktop_ids, vec!["dms"]);
         assert_eq!(cfg.service.refetch_interval_secs, 300);
+        assert_eq!(cfg.ip.source, IpSource::Egress);
         assert_eq!(cfg.ip.preferred_family, Family::Ipv6);
         assert_eq!(cfg.providers.len(), 3);
         assert_eq!(cfg.providers[0].name, "c");
@@ -957,6 +958,69 @@ gmaps = """#,
         let err = Config::from_toml_str(conflicting_filter).unwrap_err();
         assert_eq!(err.kind(), "CONFIG_INVALID");
         assert!(err.to_string().contains("mutually exclusive"), "{err}");
+    }
+
+    #[test]
+    fn defaults_to_egress_and_rejects_local_source() {
+        let explicit_connection = r#"
+            [service]
+            allow_all_desktop_ids = true
+            [[providers]]
+            name = "x"
+            url = "https://example.test/"
+            profile = "gmaps"
+            source = "connection"
+        "#;
+        let cfg = Config::from_toml_str(explicit_connection).unwrap();
+        assert_eq!(cfg.ip.source, IpSource::Egress);
+        assert_eq!(cfg.providers[0].source, IpSource::Connection);
+
+        let inherited = r#"
+            [service]
+            allow_all_desktop_ids = true
+            [[providers]]
+            name = "x"
+            url = "https://example.test/{ip}"
+            profile = "gmaps"
+        "#;
+        let cfg = Config::from_toml_str(inherited).unwrap();
+        assert_eq!(cfg.ip.source, IpSource::Egress);
+        assert_eq!(cfg.providers[0].source, IpSource::Egress);
+
+        let global_local = r#"
+            [service]
+            allow_all_desktop_ids = true
+            [ip]
+            source = "local"
+            [[providers]]
+            name = "x"
+            url = "https://example.test/"
+            profile = "gmaps"
+        "#;
+        let err = Config::from_toml_str(global_local).unwrap_err();
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+        let text = err.to_string();
+        assert!(
+            text.contains("local") || text.contains("invalid ip source"),
+            "{text}"
+        );
+
+        let provider_local = r#"
+            [service]
+            allow_all_desktop_ids = true
+            [[providers]]
+            name = "x"
+            url = "https://example.test/"
+            profile = "gmaps"
+            source = "local"
+        "#;
+        let err = Config::from_toml_str(provider_local).unwrap_err();
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+        let text = err.to_string();
+        assert!(
+            text.contains("local") || text.contains("invalid ip source"),
+            "{text}"
+        );
     }
 
     #[test]

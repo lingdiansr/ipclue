@@ -53,7 +53,6 @@ impl FromStr for Family {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IpSource {
-    Local,
     Egress,
     Connection,
 }
@@ -61,7 +60,6 @@ pub enum IpSource {
 impl IpSource {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Local => "local",
             Self::Egress => "egress",
             Self::Connection => "connection",
         }
@@ -73,7 +71,6 @@ impl FromStr for IpSource {
 
     fn from_str(s: &str) -> Result<Self> {
         match s {
-            "local" => Ok(Self::Local),
             "egress" => Ok(Self::Egress),
             "connection" => Ok(Self::Connection),
             _ => Err(Error::Config(format!("invalid ip source {s:?}"))),

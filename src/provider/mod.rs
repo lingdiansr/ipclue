@@ -9,7 +9,8 @@ use tokio::sync::OwnedMutexGuard;
 use crate::config::{Config, ProviderConfig};
 use crate::error::{Error, Result, truncate_utf8};
 use crate::ip_source::{
-    list_local_addresses, parse_egress_ip, select_local_address, usable_address,
+    LocalAddress, list_local_addresses, parse_egress_ip, select_public_local_address,
+    usable_address,
 };
 use crate::net::{build_client, check_url_family};
 use crate::parser;
@@ -248,15 +249,6 @@ impl ProviderEngine {
                     provider.name
                 )));
             }
-            IpSource::Local => {
-                let addresses = list_local_addresses()?;
-                select_local_address(
-                    &addresses,
-                    provider.family,
-                    self.config.ip.allow_private,
-                    &self.config.ip.ignored_interfaces,
-                )?
-            }
             IpSource::Egress => self.resolve_egress(provider.family).await?,
         };
         Ok(ip.to_string())
@@ -280,6 +272,22 @@ impl ProviderEngine {
     }
 
     async fn resolve_egress_family(&self, family: Family) -> Result<IpAddr> {
+        let local_addresses = list_local_addresses().ok();
+        self.resolve_egress_family_with_local(family, local_addresses.as_deref())
+            .await
+    }
+
+    async fn resolve_egress_family_with_local(
+        &self,
+        family: Family,
+        local_addresses: Option<&[LocalAddress]>,
+    ) -> Result<IpAddr> {
+        if let Some(addresses) = local_addresses
+            && let Some(ip) =
+                select_public_local_address(addresses, family, &self.config.ip.ignored_interfaces)
+        {
+            return Ok(ip);
+        }
         if let Some((expires_at, ip)) = self.egress_cache.lock().unwrap().get(&family).copied()
             && Instant::now() < expires_at
         {
@@ -472,4 +480,88 @@ async fn read_body_limited(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(interface: &str, ip: &str) -> LocalAddress {
+        LocalAddress {
+            interface: interface.to_string(),
+            addr: ip.parse().unwrap(),
+        }
+    }
+
+    fn engine_with_ignored(ignored_interfaces: &str) -> ProviderEngine {
+        let config = Config::from_toml_str(&format!(
+            r#"
+            [service]
+            allow_all_desktop_ids = true
+            [ip]
+            source = "egress"
+            ignored_interfaces = {ignored_interfaces}
+            [ip.egress]
+            endpoints_v4 = []
+            endpoints_v6 = []
+            [[providers]]
+            name = "x"
+            url = "https://example.test/"
+            profile = "gmaps"
+            "#
+        ))
+        .unwrap();
+        ProviderEngine::new(config)
+    }
+
+    #[tokio::test]
+    async fn egress_uses_public_local_address_before_endpoints() {
+        let addrs = vec![
+            addr("wlan0", "192.168.31.114"),
+            addr("eth1", "8.8.8.8"),
+            addr("tun0", "2001:4860:4860::8888"),
+        ];
+        let engine = engine_with_ignored(r#"["lo", "tailscale*", "tun*"]"#);
+        assert_eq!(
+            engine
+                .resolve_egress_family_with_local(Family::Ipv4, Some(&addrs))
+                .await
+                .unwrap(),
+            "8.8.8.8".parse::<IpAddr>().unwrap()
+        );
+        let err = engine
+            .resolve_egress_family_with_local(Family::Ipv6, Some(&addrs))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), "IP_SOURCE_UNAVAILABLE");
+
+        let engine = engine_with_ignored(r#"["lo", "tailscale*"]"#);
+        assert_eq!(
+            engine
+                .resolve_egress_family_with_local(Family::Ipv6, Some(&addrs))
+                .await
+                .unwrap(),
+            "2001:4860:4860::8888".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn egress_skips_private_and_ignored_local_addresses() {
+        let addrs = vec![
+            addr("wlan0", "192.168.31.114"),
+            addr("lo", "127.0.0.1"),
+            addr("tun0", "2001:4860:4860::8888"),
+        ];
+        let engine = engine_with_ignored(r#"["lo", "tailscale*", "tun*"]"#);
+        let err = engine
+            .resolve_egress_family_with_local(Family::Ipv4, Some(&addrs))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), "IP_SOURCE_UNAVAILABLE");
+        let err = engine
+            .resolve_egress_family_with_local(Family::Ipv6, Some(&addrs))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), "IP_SOURCE_UNAVAILABLE");
+    }
 }
