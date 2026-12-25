@@ -4,9 +4,9 @@
 
 ## 状态
 
-当前为 **v0.1 MVP（已实现）**：`ichnaea` / `gmaps` / 外部 `jq` 解析、任意 JSON API 配置、IP 选择（local/egress/connection）、HTTP provider 回退与缓存、GeoClue2 `Manager` / `Client` / `Location` D-Bus 服务（含 `DeleteClient` 与 `allowed_uids` 调用者校验）、systemd 与 D-Bus 配置示例。
+当前为 **v0.1 MVP + GeoClue2 客户端生命周期/Agent 授权（已实现）**：`ichnaea` / `gmaps` / 外部 `jq` 解析、任意 JSON API 配置、IP 选择（local/egress/connection）、HTTP provider 回退与缓存、GeoClue2 `Manager` / `Client` / `Location` D-Bus 服务、`GetClient` 按 peer 复用与 `CreateClient`/`DeleteClient`、peer 断连回收、`AddAgent` 与 `AuthorizeApp`/`MaxAccuracyLevel` 授权、`xdg-desktop-portal` 兼容（Flatpak 应用经 portal 使用位置，直连系统总线时按 cgroup 解析应用 ID）、systemd 与 D-Bus 配置示例。
 
-尚未实现：`jq_engine = "jaq"`（v0.1 配置校验会明确拒绝；预留为后续独立 worker 引擎）、GeoClue2 Agent 授权/portal 完整兼容、`CreateClient`。行为契约以本文和 [设计文档](docs/design.md) 为准。
+尚未实现：`jq_engine = "jaq"`（v0.1 配置校验会明确拒绝；预留为后续独立 worker 引擎）。行为契约以本文和 [设计文档](docs/design.md) 为准。
 
 ## 项目目标
 
@@ -24,7 +24,7 @@
 
 ## 非目标
 
-- 首版不承诺完整的 `org.freedesktop.GeoClue2.Agent` 授权流程、Flatpak portal 兼容和所有历史接口；这些作为后续阶段。
+- 不在 ipclue 内实现 `org.freedesktop.portal.Location` 接口或 portal 权限存储；portal/Flatpak 兼容通过 GeoClue2 层提供（`xdg-desktop-portal` 作为受信任客户端调用 ipclue，应用授权与 Flatpak 权限由 portal 处理）。
 - 不内置脚本语言解释器；复杂逻辑使用 `jq`，filter 由 root 管理。
 
 ## 设计概要
@@ -52,18 +52,22 @@ org.freedesktop.GeoClue2 D-Bus 服务（Rust + zbus）
 对象：
 
 - `/org/freedesktop/GeoClue2/Manager` — `org.freedesktop.GeoClue2.Manager`
-  - `GetClient() -> o`
-  - `DeleteClient(o) -> ()`（受 `allowed_uids` 校验）
+  - `GetClient() -> o`（对同一 D-Bus peer 返回已有 Client，首次创建）
+  - `CreateClient() -> o`（每次创建新 Client）
+  - `AddAgent(s) -> ()`（按 `[agent].allowed_ids` 白名单注册该 UID 的 Agent）
+  - `DeleteClient(o) -> ()`（受 `allowed_uids` 与 Client owner 双重校验）
   - 属性：`InUse`、`AvailableAccuracyLevel`
-  - 规划：`CreateClient`
 - `/org/freedesktop/GeoClue2/Client/N` — `org.freedesktop.GeoClue2.Client`
   - 属性：`DesktopId`、`RequestedAccuracyLevel`、`TimeThreshold`、`DistanceThreshold`、`Active`、`Location`
-  - 方法：`Start()`、`Stop()`（均受 `allowed_uids` 校验，`Start` 另校验 `DesktopId`）
+  - 方法：`Start()`、`Stop()`（受 `allowed_uids` 与 Client owner 校验；`Start` 触发 Agent 授权）
   - 信号：`LocationUpdated(old, new)`
+- 用户 Agent 对象 `/org/freedesktop/GeoClue2/Agent` — `org.freedesktop.GeoClue2.Agent`
+  - `AuthorizeApp(desktop_id, requested_accuracy_level) -> (authorized, allowed_accuracy_level)`
+  - 属性：`MaxAccuracyLevel`（ipclue 在 `AddAgent` 校验和每次 `Start` 时读取）
 - `/org/freedesktop/GeoClue2/Client/N/Location/M` — `org.freedesktop.GeoClue2.Location`
   - 属性：`Latitude`、`Longitude`、`Accuracy`、`Timestamp`、`Description`，其余标准属性可靠地返回空值/零值
 
-首版以 DMS 实际使用路径为验收对象，同时尽量补齐可安全返回的标准属性与只读语义。
+首版以 DMS 与 `xdg-desktop-portal` 实际使用路径为验收对象，同时尽量补齐可安全返回的标准属性与只读语义。
 
 ## 快速开始
 
@@ -82,8 +86,12 @@ cargo test
 # /etc/ipclue/config.toml
 [service]
 refetch_interval_secs = 600
-allowed_desktop_ids = ["dms"]
-allowed_uids = []           # 非空时仅允许这些 UID 调用 Start/Stop/DeleteClient；空 = 不限制
+allowed_desktop_ids = ["dms", "xdg-desktop-portal"]  # 受信任客户端；其他 DesktopId 走 Agent 授权
+allowed_uids = []           # 非空时仅允许这些 UID 调用 Start/Stop/DeleteClient/AddAgent；空 = 不限制
+
+[agent]
+allowed_ids = ["geoclue-demo-agent"]  # 允许通过 AddAgent 注册的 agent id；空 = 禁止注册 agent
+authorize_timeout_secs = 60
 
 [ip]
 preferred_family = "ipv6"   # ipv4 | ipv6 | auto
@@ -164,7 +172,10 @@ gmaps = "…"
 ## 部署与共存
 
 - 安装 systemd 服务 `ipclue.service`，以及 `/usr/share/dbus-1/system.d/org.freedesktop.GeoClue2.conf` 和 D-Bus activation 文件；部署前创建静态系统用户/组 `ipclue`（例如 `useradd --system --no-create-home --shell /usr/sbin/nologin ipclue`）。
-- `[service].allowed_uids` 为空时不再限制调用者 UID（仍执行 `DesktopId` 检查）；建议填入允许调用 `Start`/`Stop`/`DeleteClient` 的桌面用户 UID。
+- `[service].allowed_uids` 为空时不再限制调用者 UID；建议填入允许调用 `Start`/`Stop`/`DeleteClient`/`AddAgent` 的桌面用户 UID。`Start`/`Stop`/`DeleteClient` 还要求调用者就是创建该 Client 的同一 D-Bus peer。
+- 受信任客户端（`allowed_desktop_ids` 或 `allow_all_desktop_ids = true`）跳过 `AuthorizeApp`，但仍受该 UID 已注册 Agent 的 `MaxAccuracyLevel` 约束；非受信任客户端需要同 UID 已注册且被 `[agent].allowed_ids` 允许的 Agent 同意，`AuthorizeApp` 受 `[agent].authorize_timeout_secs` 限制。Agent 的 `MaxAccuracyLevel` 在 `AddAgent` 与每次 `Start` 采样，运行中变更不影响已 active 客户端。
+- Flatpak 应用通过 `xdg-desktop-portal` 使用位置（portal 负责应用权限与提示）；Flatpak 应用直连系统总线时，从 `/proc/<pid>/cgroup` 解析应用 ID，优先于客户端设置的 `DesktopId`。
+- 安装的 `dbus/org.freedesktop.GeoClue2.conf` 已包含 ipclue 向 `/org/freedesktop/GeoClue2/Agent` 发送 `AuthorizeApp`/`Properties` 调用的权限。
 - 替换系统 `geoclue.service` 时二者不能同时占用 `org.freedesktop.GeoClue2`，必须明确只启用其中一个。
 - 本服务只处理 IP 定位，因此高精度定位请求会退化到城市级；`AvailableAccuracyLevel` 按 IP 能力报告。
 - 若需要完整 GeoClue 行为，更推荐先用 GeoClue + 本地 Ichnaea 适配层；`ipclue` 面向希望完全控制 IP 定位链路、且接受该能力边界的场景。
@@ -182,7 +193,9 @@ ipclue/
 │   ├── ip_source.rs       # local/egress IP 选择与接口过滤
 │   ├── net.rs             # 强制协议族的 HTTP client/DNS resolver
 │   ├── types.rs / error.rs
-│   ├── dbus/mod.rs        # Manager/Client/Location 对象与生命周期
+│   ├── dbus/mod.rs        # Manager/Client/Location 对象与生命周期、Agent 授权
+│   ├── dbus/agent.rs      # Agent D-Bus 调用（AuthorizeApp/MaxAccuracyLevel）
+│   ├── dbus/identity.rs   # Flatpak cgroup 应用 ID 解析
 │   ├── provider/mod.rs    # HTTP、缓存、负缓存、回退链、single-flight
 │   └── parser/
 │       ├── mod.rs         # 响应分发、运行时校验
@@ -207,7 +220,7 @@ ipclue/
 1. **MVP**：最小 GeoClue2 对象、DMS 客户端可用、单 HTTP provider、原生 `ichnaea`/`gmaps` 解析、`jq` 解析（`jq` 引擎）、缓存与超时。
 2. **可用性**：多 provider 回退、IPv4/IPv6 选择、配置校验、systemd 打包、D-Bus 集成测试。
 3. **兼容性**：`AvailableAccuracyLevel`/`InUse`/完整属性、客户端生命周期、阈值语义。
-4. **完整接入**：Agent 授权、portal/Flatpak 兼容。
+4. **完整接入（已实现）**：`CreateClient`/按 peer Client 生命周期、Agent 授权、`xdg-desktop-portal`/Flatpak 兼容。
 
 详见 [设计文档](docs/design.md)。
 

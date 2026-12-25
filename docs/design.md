@@ -9,7 +9,7 @@
 兼容性分两级：
 
 - **DMS 兼容（v0.1 验收目标）**：DMS 的 GeoClue2 客户端可以创建客户端、启动定位、接收 `LocationUpdated`，读取经纬度与精度。
-- **GeoClue2 完整兼容（后续目标）**：补齐 `CreateClient`、`org.freedesktop.GeoClue2.Agent` 授权、完整属性、客户端生命周期和 portal 行为。在实现前文档和日志必须明确标注“IP-only GeoClue2 服务”，不宣称完整替代 GeoClue。`DeleteClient` 与基于 `allowed_uids` 的调用者 UID 校验已在 v0.1 实现。
+- **GeoClue2 客户端生命周期/Agent/portal 兼容（已实现）**：`CreateClient`、按 peer 复用的 `GetClient`、peer 断连回收、`org.freedesktop.GeoClue2.Agent` 授权、Flatpak cgroup 应用 ID，以及 `xdg-desktop-portal` 的 Location 后端兼容。ipclue 仍是 IP-only 服务，不实现 portal 的 D-Bus 接口或权限存储；`DeleteClient` 与基于 `allowed_uids` 的调用者 UID 校验已在 v0.1 实现。
 
 ## 2. D-Bus 对象模型
 
@@ -22,11 +22,14 @@
 
 | 成员 | 类型 | 行为 |
 |---|---|---|
-| `GetClient` | method `() -> o` | 创建并返回一个 Client 对象路径 |
-| `CreateClient` | method `() -> o` | 后续阶段：同 `GetClient`，成功时注册为可删除客户端 |
-| `DeleteClient` | method `(o)` | 停止并销毁客户端；受 `allowed_uids` 校验 |
+| `GetClient` | method `() -> o` | 对同一 D-Bus peer 返回已有 Client；该 peer 尚无 Client 时创建新对象并记录 owner |
+| `CreateClient` | method `() -> o` | 每次调用都创建新的 Client 对象并记录 owner |
+| `AddAgent` | method `(s) -> ()` | 注册 `id` 对应用户会话的 Agent；`id` 必须在 `[agent].allowed_ids` 中，Flatpak 应用不能注册 |
+| `DeleteClient` | method `(o)` | 停止并销毁客户端；校验 `allowed_uids`、Client owner；从注册表移除对象 |
 | `AvailableAccuracyLevel` | property `u`（只读） | IP 定位报告城市级，值 `2` |
 | `InUse` | property `b`（只读） | 存在至少一个活动客户端时 `true` |
+
+所有 Client 绑定创建它的 D-Bus peer unique name；peer 断开时由 `NameOwnerChanged` 监听回收其全部 Client 与 Location 对象。非 flatpak 客户端也按 peer 清理。`GetClient`/`CreateClient` 本身不等待 Agent；授权在 `Start()` 执行。
 
 ### 2.2 Client
 
@@ -41,16 +44,19 @@
 | `DistanceThreshold` | property `u`（读写） | 非零时，新位置与旧位置距离小于阈值则抑制 `LocationUpdated` |
 | `Active` | property `b`（只读） | `Start()` 后为 `true`，`Stop()` 后为 `false` |
 | `Location` | property `o`（只读） | 最近一次 Location 对象路径；尚无结果时为空对象路径 `/` |
-| `Start` | method `() -> ()` | 校验调用者 UID（若配置 `allowed_uids`）与 `DesktopId` 后启动定位循环 |
-| `Stop` | method `() -> ()` | 校验调用者 UID（若配置 `allowed_uids`）后停止定位循环并取消等待中的刷新 |
+| `Start` | method `() -> ()` | 校验 UID/owner/被信任状态后按 Agent 规则授权并启动定位循环；已 active 时为幂等成功 |
+| `Stop` | method `() -> ()` | 校验 UID/owner 后停止定位循环并取消等待中的刷新/授权 |
 | `LocationUpdated` | signal `(o, o)` | `oldLocationPath, newLocationPath`；首次定位的 old 为空对象路径 `/` |
 
 `Start()` 的授权规则：
 
-- 若 `[service].allowed_uids` 非空，调用者 UID 必须在列表中；`Start`/`Stop`/`DeleteClient` 均检查，列表为空时不限制调用者 UID。
-- `DesktopId` 在 `[service].allowed_desktop_ids` 中允许（仅 `Start` 检查）。
-- 配置 `allow_all_desktop_ids = true` 时允许任意 DesktopId。
-- 否则返回 D-Bus 错误，不启动 provider。v0.1 不实现 Agent 交互；`DesktopId` 检查不是调用者身份边界。
+- 若 `[service].allowed_uids` 非空，调用者 UID 必须位于列表中；`Start`/`Stop`/`DeleteClient`/`AddAgent` 均检查，空列表表示不限制调用者 UID。`Start`/`Stop`/`DeleteClient` 还要求调用者就是该 Client 的创建 peer。
+- 客户端有效 desktop 标识：优先使用从调用进程 `/proc/<pid>/cgroup` 解析的 Flatpak 应用 ID，否则使用客户端设置的 `DesktopId`；为空时拒绝 `Start`。
+- 有效 desktop id 在 `[service].allowed_desktop_ids` 中，或 `allow_all_desktop_ids = true` 时为受信任客户端：跳过 `AuthorizeApp`，但仍受该 UID 已注册 Agent 的 `MaxAccuracyLevel` 约束。
+- 非受信任客户端：若该调用者 UID 没有已注册 Agent，返回 `AccessDenied`；若存在 Agent，则先读取 `MaxAccuracyLevel`（0 拒绝），再将请求精度按 1..=min(MaxAccuracyLevel,2) 截断后调用 `AuthorizeApp(desktop_id, requested_accuracy_level)`；要求返回 `(true, level)` 且 `min(level, MaxAccuracyLevel, 2) > 0`。`AuthorizeApp` 受 `[agent].authorize_timeout_secs` 限制（默认 60）。
+- Agent 注册对象路径为 `/org/freedesktop/GeoClue2/Agent`，接口 `org.freedesktop.GeoClue2.Agent`，方法 `AuthorizeApp(s,u)->(b,u)`，属性 `MaxAccuracyLevel`（`u`）。`AddAgent` 校验方法存在并读取该属性；Agent peer 断开时从 UID 注册表移除。`MaxAccuracyLevel` 在 `AddAgent` 与每次 `Start` 采样，运行中变更不主动停止已 active 客户端。
+- `Start()` 授权进行中再次 `Start()` 返回“authorization request already pending”；`Stop`/`DeleteClient` 通过 generation 递增取消未完成的授权结果。授权失败路径必须清除 pending 标记以允许重试。
+- `DesktopId` 检查本身不是调用者身份边界；受信任列表用于 DMS/portal 等已知客户端，其他客户端需 Agent 同意。
 
 ### 2.3 Location
 
@@ -78,15 +84,21 @@
 
 ```toml
 [service]
-allowed_desktop_ids = ["dms"]
+allowed_desktop_ids = ["dms", "xdg-desktop-portal"]  # 受信任客户端；其他桌面 ID 走 Agent 授权
 allow_all_desktop_ids = false
-allowed_uids = []          # 可选；非空时仅允许这些 UID 调用 Start/Stop/DeleteClient
+allowed_uids = []          # 可选；非空时仅允许这些 UID 调用 Start/Stop/DeleteClient/AddAgent
 default_accuracy = 25000
 max_stale_secs = 3600
 refetch_interval_secs = 600
+
+[agent]
+allowed_ids = ["geoclue-demo-agent"]  # 允许通过 Manager.AddAgent 注册的 agent id；空 = 禁止 agent
+authorize_timeout_secs = 60           # > 0；约束 AuthorizeApp 调用等待时间
 ```
 
-`allowed_uids` 为空表示不限制调用者 UID；配置后 `Start`/`Stop`/`DeleteClient` 通过 D-Bus `GetConnectionUnixUser` 校验调用者。`default_accuracy` 必须为有限非负数，并作为所有 parser 在 provider 未提供 `accuracy` 时的默认值。
+`allowed_uids` 为空表示不限制调用者 UID；配置后 `Start`/`Stop`/`DeleteClient`/`AddAgent` 通过 D-Bus `GetConnectionUnixUser` 校验调用者。`default_accuracy` 必须为有限非负数，并作为所有 parser 在 provider 未提供 `accuracy` 时的默认值。`[agent].allowed_ids` 每项不得为空；`authorize_timeout_secs` 必须大于 0；`allowed_desktop_ids`、`allow_all_desktop_ids=false` 与 `agent.allowed_ids` 三者同时为空（没有客户端可启动）时配置无效。`Start()` 的完整授权矩阵见 §2.2。
+
+**Portal / Flatpak 兼容**：`xdg-desktop-portal` 的 Location 后端调用 `GetClient`、设置 `DesktopId = "xdg-desktop-portal"`、`RequestedAccuracyLevel = 5`、`TimeThreshold = 0`、`DistanceThreshold = 0` 后调用 `Start()`，并读取 `LocationUpdated` 与新 Location 的 `Properties.GetAll`。示例配置默认将 `xdg-desktop-portal` 列入受信任列表；portal 自己负责应用权限、Access 提示与 Flatpak 权限存储。ipclue 不导出 `org.freedesktop.portal.Location`，也不实现 portal 权限存储。
 
 ### 3.2 IP 选择
 
@@ -291,7 +303,7 @@ WantedBy=multi-user.target
 安装契约：
 
 - 部署前创建静态系统用户/组 `ipclue`（例如 `useradd --system --no-create-home --shell /usr/sbin/nologin ipclue`）；`ipclue.service` 以该用户运行，不使用 `DynamicUser`。
-- D-Bus policy `/usr/share/dbus-1/system.d/org.freedesktop.GeoClue2.conf` 允许 root 和 `ipclue` 占用服务名，默认上下文允许访问 `org.freedesktop.GeoClue2`；服务名称唯一占用。
+- D-Bus policy `/usr/share/dbus-1/system.d/org.freedesktop.GeoClue2.conf` 允许 root 和 `ipclue` 占用服务名，默认上下文允许访问 `org.freedesktop.GeoClue2`；同时允许 `root`/`ipclue` 向 `/org/freedesktop/GeoClue2/Agent` 发送 `org.freedesktop.GeoClue2.Agent` 与 `Properties` 调用；服务名称唯一占用。
 - 需要替换系统 GeoClue 时停用并 `mask` 原 `geoclue.service`；二者不能同时运行。
 - 卸载/回退时应恢复原 GeoClue 服务；配置和过滤文件不自动删除用户数据。
 
@@ -310,8 +322,11 @@ WantedBy=multi-user.target
 ### 9.2 D-Bus 集成测试
 
 - 在隔离的 `dbus-run-session`/测试总线启动服务，检查 `Introspect` 暴露的接口、签名和属性权限。
-- `GetClient` + 设置 `DesktopId` + `Start` 后收到 `LocationUpdated`，Location 属性可读；`Stop` 后 Active 为 false。
-- 不允许的 DesktopId 调用 `Start` 返回错误；配置 `allowed_uids` 后非允许 UID 的 `Start`/`Stop`/`DeleteClient` 返回 `AccessDenied` 且不删除客户端对象。
+- `GetClient` 对同一 peer 复用 Client，`CreateClient` 每次返回新路径；三个客户端分别受 owner 约束，其他 peer 的 `Start`/`Stop`/`DeleteClient` 返回 `AccessDenied`；peer 断开后 Client/Location 对象回收且 `InUse` 回到 false。
+- `GetClient` + 设置 `DesktopId` + `Start` 后收到 `LocationUpdated`，Location 属性可读；`Stop` 后 Active 为 false；已 active 时再次 `Start` 幂等成功。
+- 不允许的 DesktopId 且无 Agent 时 `Start` 返回错误；配置 `allowed_uids` 后非允许 UID 的 `Start`/`Stop`/`DeleteClient`/`AddAgent` 返回 `AccessDenied` 且不删除客户端对象。
+- Agent：`AddAgent` 白名单校验；`MaxAccuracyLevel=0` 对受信任客户端也拒绝 `Start`；非受信任客户端收到 `AuthorizeApp` 参数与截断后的请求精度，拒绝/超时/断开后行为符合 §2.2；超时后清除 pending 可重试。
+- 模拟 `xdg-desktop-portal`：同一连接 `GetClient` 复用同一 Client，设置 `DesktopId="xdg-desktop-portal"`/阈值后 `Start`，收到 `LocationUpdated` 且可读 Location 属性；重复 `GetClient`/`Start` 幂等；断开连接后 Client 回收。
 - 多个客户端共享刷新结果；`TimeThreshold`/`DistanceThreshold` 行为可观察。
 - 用本地 mock HTTP server 返回 ipinfo/ichnaea/gmaps 数据，校验请求方法/body/Content-Type 与解析结果，验证不依赖外部网络。
 
@@ -335,7 +350,6 @@ WantedBy=multi-user.target
 
 ## 10. 待决问题
 
-- 是否在 v0.2 实现完整 `org.freedesktop.GeoClue2.Agent` 与 portal 兼容。
 - `jaq` 作为自启动 worker 进程的打包、builtin 裁剪清单和与 jq 的特性差异；建议 v0.1 只发外部 `jq` 引擎，`jaq` 作为可选后续引擎。
 - egress 探测端点默认值、隐私影响和超时/缓存策略。
 - 是否需要配置热加载（SIGHUP）以及 reload 时允许多少次失败回退。
