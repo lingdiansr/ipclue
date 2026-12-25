@@ -1,0 +1,343 @@
+# ipclue 设计文档
+
+本文定义 `ipclue` v0.1 的实现契约。README 给出概览；这里记录接口、配置、算法、错误处理和验收标准，避免实现阶段临时决定行为。
+
+## 1. 范围与兼容性定义
+
+`ipclue` 在系统总线上占用 `org.freedesktop.GeoClue2`，向客户端提供 GeoClue2 兼容的 `Manager`、`Client`、`Location` 对象。定位数据仅来自 IP，不实现 WiFi、蜂窝、GPS、NMEA 等来源。
+
+兼容性分两级：
+
+- **DMS 兼容（v0.1 验收目标）**：DMS 的 GeoClue2 客户端可以创建客户端、启动定位、接收 `LocationUpdated`，读取经纬度与精度。
+- **GeoClue2 完整兼容（后续目标）**：补齐 `CreateClient`、`org.freedesktop.GeoClue2.Agent` 授权、完整属性、客户端生命周期和 portal 行为。在实现前文档和日志必须明确标注“IP-only GeoClue2 服务”，不宣称完整替代 GeoClue。`DeleteClient` 与基于 `allowed_uids` 的调用者 UID 校验已在 v0.1 实现。
+
+## 2. D-Bus 对象模型
+
+服务名：`org.freedesktop.GeoClue2`（系统总线）。对象路径和成员签名必须与 GeoClue2 规范一致。
+
+### 2.1 Manager
+
+对象路径：`/org/freedesktop/GeoClue2/Manager`  
+接口：`org.freedesktop.GeoClue2.Manager`
+
+| 成员 | 类型 | 行为 |
+|---|---|---|
+| `GetClient` | method `() -> o` | 创建并返回一个 Client 对象路径 |
+| `CreateClient` | method `() -> o` | 后续阶段：同 `GetClient`，成功时注册为可删除客户端 |
+| `DeleteClient` | method `(o)` | 停止并销毁客户端；受 `allowed_uids` 校验 |
+| `AvailableAccuracyLevel` | property `u`（只读） | IP 定位报告城市级，值 `2` |
+| `InUse` | property `b`（只读） | 存在至少一个活动客户端时 `true` |
+
+### 2.2 Client
+
+对象路径：`/org/freedesktop/GeoClue2/Client/N`  
+接口：`org.freedesktop.GeoClue2.Client`
+
+| 成员 | 类型 | 行为 |
+|---|---|---|
+| `DesktopId` | property `s`（读写） | 客户端标识，用于 `allowed_desktop_ids` 检查 |
+| `RequestedAccuracyLevel` | property `u`（读写） | 接受但 IP 源最高只满足城市级；不因请求 exact 报错 |
+| `TimeThreshold` | property `u`（读写） | 刷新最小间隔秒数；刷新周期同时受 `refetch_interval_secs` 与 provider `cache_ttl_secs` 下限约束 |
+| `DistanceThreshold` | property `u`（读写） | 非零时，新位置与旧位置距离小于阈值则抑制 `LocationUpdated` |
+| `Active` | property `b`（只读） | `Start()` 后为 `true`，`Stop()` 后为 `false` |
+| `Location` | property `o`（只读） | 最近一次 Location 对象路径；尚无结果时为空对象路径 `/` |
+| `Start` | method `() -> ()` | 校验调用者 UID（若配置 `allowed_uids`）与 `DesktopId` 后启动定位循环 |
+| `Stop` | method `() -> ()` | 校验调用者 UID（若配置 `allowed_uids`）后停止定位循环并取消等待中的刷新 |
+| `LocationUpdated` | signal `(o, o)` | `oldLocationPath, newLocationPath`；首次定位的 old 为空对象路径 `/` |
+
+`Start()` 的授权规则：
+
+- 若 `[service].allowed_uids` 非空，调用者 UID 必须在列表中；`Start`/`Stop`/`DeleteClient` 均检查，列表为空时不限制调用者 UID。
+- `DesktopId` 在 `[service].allowed_desktop_ids` 中允许（仅 `Start` 检查）。
+- 配置 `allow_all_desktop_ids = true` 时允许任意 DesktopId。
+- 否则返回 D-Bus 错误，不启动 provider。v0.1 不实现 Agent 交互；`DesktopId` 检查不是调用者身份边界。
+
+### 2.3 Location
+
+对象路径：`/org/freedesktop/GeoClue2/Client/N/Location/M`  
+接口：`org.freedesktop.GeoClue2.Location`
+
+| property | 类型 | 行为 |
+|---|---|---|
+| `Latitude` | `d` | 必填，来自 provider 输出并已校验 |
+| `Longitude` | `d` | 必填，来自 provider 输出并已校验 |
+| `Accuracy` | `d` | 米；provider 未提供时使用 `[service].default_accuracy`（默认 `25000`） |
+| `Timestamp` | `t` | Unix 秒；provider 未提供时取本次刷新完成时间；要求非负且 ≤ `253402300799`（9999-12-31T23:59:59Z），否则 `OUTPUT_INVALID` |
+| `Description` | `s` | 可选；未提供时为空字符串 |
+| `Altitude` | `d` | 始终 `0` |
+| `Speed` | `d` | 始终 `0` |
+| `Heading` | `d` | 始终 `0` |
+
+每次成功更新创建新的 Location 对象路径，`LocationUpdated` 先发旧路径再发新路径；旧 Location 对象在客户端停止后回收。路径编号只增不重置，避免客户端缓存旧对象时复用同一路径。
+
+## 3. 配置模型
+
+配置路径：`/etc/ipclue/config.toml`，root 拥有、服务只读。未知字段和非法值在启动时直接拒绝（fail closed），并指出字段路径。
+
+### 3.1 服务与授权
+
+```toml
+[service]
+allowed_desktop_ids = ["dms"]
+allow_all_desktop_ids = false
+allowed_uids = []          # 可选；非空时仅允许这些 UID 调用 Start/Stop/DeleteClient
+default_accuracy = 25000
+max_stale_secs = 3600
+refetch_interval_secs = 600
+```
+
+`allowed_uids` 为空表示不限制调用者 UID；配置后 `Start`/`Stop`/`DeleteClient` 通过 D-Bus `GetConnectionUnixUser` 校验调用者。`default_accuracy` 必须为有限非负数，并作为所有 parser 在 provider 未提供 `accuracy` 时的默认值。
+
+### 3.2 IP 选择
+
+```toml
+[ip]
+source = "local"          # local | egress | connection
+preferred_family = "ipv6" # ipv4 | ipv6 | auto
+allow_private = false
+ignored_interfaces = ["lo", "tailscale*", "tun*", "docker*", "veth*"]
+
+[ip.egress]
+timeout_ms = 3000
+cache_ttl = 3600
+endpoints_v4 = ["https://api.ipify.org"]
+endpoints_v6 = ["https://api6.ipify.org"]
+```
+
+`source` 决定 provider 的 `{ip}` 如何解析：
+
+- `local`：枚举本机接口地址，过滤 loopback、link-local、多播/未指定、私网/ULA、CGNAT（`100.64.0.0/10`）、及 `ignored_interfaces` 匹配的接口；按 `preferred_family` 选目标协议族，再按接口名排序取第一个。没有可用地址时尝试下一个协议族，仍无则报 `IP_SOURCE_UNAVAILABLE`。
+- `egress`：按 `preferred_family` 请求对应的 endpoint（IPv4 endpoint 必须只能经 IPv4，IPv6 endpoint 必须只能经 IPv6），从响应文本或 JSON 中解析 IP，校验后缓存 `cache_ttl` 秒。探测失败按 provider 失败处理，不返回除 `EGRESS_UNAVAILABLE` 外的任意内容。
+- `connection`：不解析 `{ip}`；请求 URL 中不得出现 `{ip}`，定位结果由目标 API 根据连接源地址推断。`family` 仍用于控制出站协议族。
+
+### 3.3 Provider 定义
+
+```toml
+[[providers]]
+name = "<name>"
+# 请求
+url = "https://ipinfo.io/{ip}/json"   # 支持 {ip} 与 [secrets] 引用
+method = "GET"                        # GET | POST
+headers = { "Accept" = "application/json" }
+body = ""                             # POST body 模板，支持 {ip} 与 secrets
+family = "ipv6"                       # auto | ipv4 | ipv6；覆盖 [ip].preferred_family
+source = "local"                      # 覆盖 [ip].source；connection 时 URL 不得含 {ip}
+timeout_ms = 5000
+max_body_bytes = 262144
+max_redirects = 2
+
+# 调度
+cache_ttl_secs = 600                  # 别名 cache_ttl
+negative_cache_ttl_secs = 60
+priority = 10                         # 升序尝试，同优先级按配置顺序；默认 0
+
+# 预设与解析（二选一：用 profile 预填，或显式写 parser）
+# profile = "ichnaea"                 # ichnaea | gmaps；预填请求默认值和 parser
+parser = "jq"                         # ichnaea | gmaps | jq（使用 profile 时可省略）
+jq_engine = "jq"                      # jq | jaq；v0.1 仅实现 jq，jaq 配置会被拒绝（预留 worker）
+filter = '''...'''                    # 内联表达式，或使用 filter_file = "/etc/ipclue/filters/xxx.jq"
+```
+
+`profile` 仅提供默认值，不改变 provider 身份：
+
+- `profile = "ichnaea"`：默认 `method = "POST"`、`body = '{"considerIp":true}'`、`headers.Content-Type = "application/json"`、`parser = "ichnaea"`。
+- `profile = "gmaps"`：默认 `method = "POST"`、`body = '{"considerIp":true}'`、`headers.Content-Type = "application/json"`、`parser = "gmaps"`。
+- 显式写出的 `method`、`body`、`headers`、`parser` 覆盖 profile 默认值；`profile` 与 `parser` 同时出现且 `parser` 不是对应值时，配置校验失败。
+
+原生解析器由 Rust `serde` 结构实现，不经过 jq 子进程：
+
+- `ichnaea`：读取 Ichnaea geolocate `v1` 顶层响应：
+  ```json
+  {"location": {"lat": 12.3456, "lng": 78.9012}, "accuracy": 25000}
+  ```
+  `location` 必填且 `lat`/`lng` 为数字；`accuracy` 可缺省（默认取 `[service].default_accuracy`，默认 `25000`）；忽略未知扩展字段。Ichnaea 兼容服务（BeaconDB、Positon、自建 `url`）直接使用该 parser。
+- `gmaps`：读取 Google Geolocation API 响应：
+  ```json
+  {"location": {"lat": 12.3456, "lng": 78.9012}, "accuracy": 25000}
+  ```
+  与 Ichnaea 结构相同，但额外识别 Google 风格错误响应：
+  ```json
+  {"error": {"code": 400, "message": "…", "status": "INVALID_ARGUMENT"}}
+  ```
+  该响应转为 `PROVIDER_API_ERROR`，附带 `code` 与 `status`；`message` 只写日志，不拼进 D-Bus 错误正文/secret 日志。
+- `jq`：非 Ichnaea/gmaps 的任意 API 唯一表达式模式；v0.1 仅实现 `jq_engine = "jq"`（外部 `jq`，要求 ≥ 1.8.2），`jq_engine = "jaq"` 配置会被明确拒绝，预留给后续独立 worker 进程实现。两者共用同一输出契约和配置校验，不暴露成两个独立 parser 值，避免测试矩阵翻倍。API 响应必须是合法 JSON；非 JSON 响应不在支持范围。不维护额外的 JSON 路径或正则解析器。后续启用 jaq 时，ipinfo、vore、ipwho.is 等示例 filter 必须在两种引擎的 CI 中保持一致，并记录 jaq 未支持的 jq 特性。
+
+Rust 侧共享结构约定（`src/parser/ichnaea.rs`、`src/parser/gmaps.rs` 或共享模块）：
+
+```rust
+#[derive(serde::Deserialize)]
+struct LocationEnvelope {
+    location: LatLng,
+    accuracy: Option<f64>,
+    description: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct LatLng {
+    lat: f64,
+    lng: f64,
+}
+```
+
+两个解析器输出统一内部类型 `ParsedLocation { lat, lng, accuracy, timestamp, description }`，之后走同一套范围/有限值校验；未知字段允许以便 API 增加元数据。错误响应（Ichnaea 的 `error` 字段、gmaps 的 `error` 对象、缺失 `location`）不得当成 `0,0` 坐标处理。
+
+`jq` filter 的输入是预校验后的单个 JSON 文档；输出必须恰好是一个对象：
+
+```json
+{"lat": 12.3456, "lng": 78.9012, "accuracy": 25000, "timestamp": 1700000000, "description": "Example City"}
+```
+
+`lat`、`lng` 必填；`accuracy`、`timestamp`、`description` 可选。多输出、无输出、非对象输出均视为 `PARSE_ERROR`。
+
+`jq` 模式只接受合法 JSON 响应；服务在把 body 交给 jq/jaq 前先用 `serde_json` 解析为单个文档，限制 body 大小与默认递归深度（128），并拒绝尾部拼接的第二个 JSON 值，防止 jq 流式解析 `input`/`inputs` 读到额外内容。filter 可以是内联 `filter`（作为独立 argv 在 `--` 之后传给子进程，不经 shell；启动时有界编译检查），也可以是 root 拥有的 `filter_file`（通过 `-f` 传入）；两者互斥。`filter_file` 必须是绝对路径、root 拥有的普通文件，不可被 group/other 写且 world-readable（0644 风格），启动时校验权限与所有者。`jq_engine` 与 `filter_file` 一样由 root 配置控制。
+
+### 3.4 Secrets
+
+```toml
+[secrets]
+gmaps = "…"
+```
+
+`{gmaps}` 可用于 `url`、headers 和 `body` 的模板插值；日志、错误和 `jq` 子进程环境中不得出现 secret 值（provider 连接错误的 URL query/userinfo 与 egress 端点 query/fragment/userinfo 会脱敏）。模板变量仅允许 `{ip}`、`{family}` 和 `[secrets]` 中声明的名称；未知变量启动时报错。secret 值不能为空且不得包含 CR/LF/NUL；URL 插值必须做 URL 组件编码，JSON body 插值必须做 JSON 字符串转义，headers 按原值使用（控制字符限制见前）。
+
+## 4. 刷新与缓存算法
+
+1. `Start()` 后，客户端进入 active 集合；首次立即刷新，后续间隔取 `max(service.refetch_interval_secs, min(provider.cache_ttl_secs), client.TimeThreshold)`（最小 provider TTL 的下界与 `refetch_interval_secs` 之间取上界）。
+2. 服务按 `priority` 升序尝试 provider：
+   - 命中缓存（key = provider name + 解析后的 `{ip}` 或 `connection` + `family`）且未过期则直接使用。
+   - 否则发起 HTTP 请求；超时、非 2xx、响应超限、解析失败、校验失败都记录为 provider 失败（不泄露 secret）；负缓存命中时保留原始错误分类。
+   - 一个 provider 失败后尝试下一个；全部失败时若有未超过 `max_stale_secs` 的上一成功结果，返回 `fresh=false` 的 stale 结果：客户端已有当前 Location 时不重建对象、不重复发送 `LocationUpdated`，仅尚无 Location 时发布一次旧结果。stale 或无结果时下一轮间隔取 `retry_interval()`：所有 provider 中非零 `negative_cache_ttl_secs` 的最小值，否则回退 `refetch_interval_secs`（至少 1 秒）；没有结果则不发送 `LocationUpdated`，客户端仍保持 active 等待。
+3. 同一 key 的并发刷新合并为 single-flight，只发一个 HTTP 请求。
+4. 新结果通过校验后才创建 Location 对象；若 `DistanceThreshold > 0` 且与当前 Location 的 haversine 距离小于阈值，抑制 `LocationUpdated`。
+5. `Stop()` 后若没有其他 active 客户端，停止定时器；再次 `Start()` 立即刷新（或从仍有效的缓存返回）。
+
+校验规则：
+
+- `lat`/`lng` 必须是有限数；lat ∈ [-90, 90]，lng ∈ [-180, 180]。
+- `accuracy` 缺省取 `[service].default_accuracy`（默认 25000）；必须有限且 ≥ 0。
+- `timestamp` 缺省当前 Unix 秒；必须是非负整数且 ≤ `253402300799`（9999-12-31T23:59:59Z），否则 `OUTPUT_INVALID`。
+- JSON 响应大小在解析前受 `max_body_bytes` 限制；所有 HTTP 重定向受限且仅允许 http/https。
+
+## 5. 出站协议族控制
+
+`family = ipv4`、`family = ipv6` 必须真正限制连接协议族，而不是仅影响 DNS 顺序。实现方式可采用自定义 resolver（过滤对应地址族）或在解析后直接连接选定地址；同时可用本地地址绑定辅助，但不得依赖 `gai.conf` 或系统全局设置。
+
+- `auto`：普通双栈连接。
+- 指定协议族但目标域名/接口无该族地址时，记为 provider 失败并回退下一个 provider。
+- `egress` 探测同样使用对应 family endpoint，不能先走 IPv4 探测却声称得到 IPv6 出口。
+
+## 6. jq/jaq 执行安全性
+
+威胁模型（v0.1 仅启用外部 `jq`；`jaq` 相关的隔离项为后续启用时的约束）：
+
+- 配置文件与 filter 由 root 控制，但 API 响应是不可信输入。
+- `jq` 表达式本身不执行 shell、不写文件、不直接发网络请求；但其计算可能耗尽 CPU/内存，`env`/`$__loc__`、`input`/`inputs`、模块路径可能泄露进程环境或本地文件。
+- `jq` 是 C 实现，存在解析器/VM 漏洞面，必须使用 ≥ 1.8.2（服务启动时执行 `jq --version` 检查）并持续更新发行版包；`jaq` 是纯 Rust，降低内存安全风险，但两者都可能被计算炸弹耗尽资源，都不能在 D-Bus 线程内同步执行。
+
+硬性要求：
+
+1. **进程边界**：`ichnaea` 与 `gmaps` 两种原生解析器都在 Rust 进程内执行，不启动子进程；`jq` 模式的两种引擎都必须运行在独立、可 kill 的子进程（`jaq` 也必须是自启动 worker 二进制，不能只用进程内线程——它没有取消 API，深递归/栈溢出会 abort）。超时 kill 整个进程组。
+2. **启动方式**：外部 `jq` 用 `Command::new("jq")` + 参数数组，不经 shell；`filter_file` 通过 `-f <file>`，内联 `filter` 作为 `--` 后的独立 argv；响应 JSON 只从 stdin 输入。禁止把响应/URL/secret 拼入 filter 源码；启动时执行有界语法检查：jq 退出码 3 视为非法 filter 并判配置失败，退出码 5（语法合法但在 null 输入上执行失败）允许，其余非成功退出码判配置失败；jaq Loader/Compiler 错误即配置失败。
+3. **环境与目录**：`env_clear()`，只设置必要 `PATH` 或使用绝对路径；`HOME=/nonexistent`；用每次调用由 `mkdtemp` 创建的私有空临时目录（0500 权限）作为 `-L`，显式替换 jq 默认模块搜索路径（`JQ_LIBRARY_PATH` 不是从环境读取的，不能作为隔离手段）；cwd 置为 `/`；子进程无配置目录读权限。`jaq` 作为库时不要注册 `env`、`input`、文件模块加载器；作为 worker 时同样以纯净环境启动。
+4. **JSON 预校验**：把 body 交给 jq/jaq 前先用 `serde_json` 解析为单个文档，限制 `max_body_bytes` 和默认递归深度（128），拒绝尾部拼接的多个 JSON 值；避免 jq 流式 `input`/`inputs` 读取到额外输入。
+5. **资源上限**：受控响应大小（默认 256 KiB）、输出上限（默认 16 KiB）、wall-clock 超时（默认 `timeout_ms`）；设置 `RLIMIT_CPU`、`RLIMIT_AS`、`RLIMIT_NOFILE`；systemd 层再设 `MemoryMax`、`CPUQuota`。
+6. **服务隔离**：`ipclue.service` 使用静态低权限用户/组 `ipclue`（`User=ipclue`、`Group=ipclue`，不使用 `DynamicUser`）、`NoNewPrivileges=yes`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`；仅暴露配置读取路径。
+7. **结果校验**：jq/jaq 非零退出、无输出、多输出、输出非对象、越界/NaN 均视为 provider 失败；不信任 filter 降低限制。
+8. **不可信 filter**：若未来允许非 root 用户配置 filter，必须改用 WASM 插件（wasmtime，fuel/memory/epoch 限制且无文件网络能力）或等价强沙箱；不得沿用“直接 jq 进程”模式。
+
+`filter_file` 路径必须是配置中声明的绝对路径、root 拥有的普通文件，不可被 group/other 写且 world-readable（0644 风格），启动时检查所有者与权限；不允许运行时按请求变量选择 filter 文件。
+
+## 7. 错误模型
+
+内部错误分类（用于日志、测试和回退判断，不直接完整暴露给远端）：
+
+- `CONFIG_INVALID`：启动失败，字段路径 + 原因。
+- `NOT_AUTHORIZED`（对外映射为 D-Bus `AccessDenied`）：调用者 UID 不在 `allowed_uids`、`desktop_id` 不允许或客户端已删除。
+- `IP_SOURCE_UNAVAILABLE`：`local`/`egress` 选不到合法地址。
+- `HTTP_ERROR`：连接失败、TLS、超时、非 2xx、重定向超限。
+- `RESPONSE_TOO_LARGE`、`PARSE_ERROR`、`OUTPUT_INVALID`、`PROVIDER_API_ERROR`（Ichnaea/gmaps 错误对象）。
+- `PROVIDER_TIMEOUT`：jq/jaq 执行超时或资源超限。
+
+对外 D-Bus 方法错误使用明确前缀（如 `org.freedesktop.GeoClue2.Error.NotAuthorized`）或通用 `org.freedesktop.DBus.Error.Failed` 附带简短原因；日志可包含 provider 名称和错误分类，但不得包含 secret（含 provider URL query/userinfo 与 egress 端点 query/userinfo/fragment）或完整响应体。
+
+## 8. systemd 与安装
+
+服务单元示例（最终以仓库 `etc/systemd/ipclue.service` 为准）：
+
+```ini
+[Unit]
+Description=ipclue GeoClue2 IP location service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ipclue --config /etc/ipclue/config.toml --bus system
+User=ipclue
+Group=ipclue
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=64M
+CPUQuota=10%
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadOnlyPaths=/etc/ipclue
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+安装契约：
+
+- 部署前创建静态系统用户/组 `ipclue`（例如 `useradd --system --no-create-home --shell /usr/sbin/nologin ipclue`）；`ipclue.service` 以该用户运行，不使用 `DynamicUser`。
+- D-Bus policy `/usr/share/dbus-1/system.d/org.freedesktop.GeoClue2.conf` 允许 root 和 `ipclue` 占用服务名，默认上下文允许访问 `org.freedesktop.GeoClue2`；服务名称唯一占用。
+- 需要替换系统 GeoClue 时停用并 `mask` 原 `geoclue.service`；二者不能同时运行。
+- 卸载/回退时应恢复原 GeoClue 服务；配置和过滤文件不自动删除用户数据。
+
+## 9. 测试与验收
+
+### 9.1 单元测试
+
+- 配置解析：未知字段/未知模板变量/非法 family/非法 jq/jaq 语法/同时设置 filter 与 filter_file/secret 缺失/模板注入拒绝；`jq_engine` 与 `profile`/parser 互斥检查。
+- 原生 `ichnaea`/`gmaps` 解析器：标准响应、缺少 `accuracy`、额外字段、错误对象（`{"error":{...}}`）、缺失 `location`、非数字/越界/空响应；确认不会启动 jq 子进程。
+- `jq` 解析器（外部 `jq` engine）：ipinfo `loc` split/tonumber、vore 字符串坐标、gmaps/ipwho.is 样例；缺字段、非数字、越界、空响应、非 JSON、尾部拼接多 JSON、超深 JSON、多输出/非对象输出；这些示例 filter 在 `jaq` engine 下使用 CI 共同子集复跑并记录差异。
+- profile 覆盖：`ichnaea`/`gmaps` 默认 `POST`、body、`Content-Type`；显式字段覆盖默认值；profile/parser 冲突拒绝。
+- IP 选择：接口过滤（loopback、私网、CGNAT、ULA、ignored pattern）、协议族优先与回退；egress 探测 IPv4/IPv6 endpoint 强制族。
+- 缓存：TTL、负缓存、provider 回退、single-flight、stale 上限。
+- 校验与错误分类：每个错误分支有确定结果。
+
+### 9.2 D-Bus 集成测试
+
+- 在隔离的 `dbus-run-session`/测试总线启动服务，检查 `Introspect` 暴露的接口、签名和属性权限。
+- `GetClient` + 设置 `DesktopId` + `Start` 后收到 `LocationUpdated`，Location 属性可读；`Stop` 后 Active 为 false。
+- 不允许的 DesktopId 调用 `Start` 返回错误；配置 `allowed_uids` 后非允许 UID 的 `Start`/`Stop`/`DeleteClient` 返回 `AccessDenied` 且不删除客户端对象。
+- 多个客户端共享刷新结果；`TimeThreshold`/`DistanceThreshold` 行为可观察。
+- 用本地 mock HTTP server 返回 ipinfo/ichnaea/gmaps 数据，校验请求方法/body/Content-Type 与解析结果，验证不依赖外部网络。
+
+### 9.3 安全测试
+
+- 恶意/死循环 filter（如递归定义、超大 `range`、超大字符串）在超时内被 kill，服务仍可响应其他客户端；`jaq` 栈溢出/abort 不得影响核心 D-Bus 进程。
+- filter 中 `env` 看不到源进程 secret；因为预校验为单个 JSON 文档，`input`/`inputs` 无额外输入可读；`-L` 空目录与 `ProtectSystem` 阻止模块路径读取本地文件。
+- 超大响应、慢响应、错误 TLS、重定向循环均在限制内失败；启动时低版本 jq 被拒绝。
+- 日志不含 secret、Authorization 头、provider URL query/userinfo、egress 端点 query/fragment/userinfo 或完整响应体。
+
+### 9.4 端到端验收
+
+在 `test-host` 上：
+
+1. 停用原 `geoclue.service`，启动 `ipclue.service`。
+2. 配置 provider：
+   - `ipinfo`，`source = "local"` 或 `"connection"`，`family = "ipv6"`；
+   - 解析 `.loc` 得到示例城市大学坐标。
+3. 用原版 DMS 验证 `location.getState` 返回正确经纬度，日志无 QML/服务错误。
+4. 用 IPv4/IPv6 切换、清空/无效响应和不可达 provider 验证回退与缓存行为。
+
+## 10. 待决问题
+
+- 是否在 v0.2 实现完整 `org.freedesktop.GeoClue2.Agent` 与 portal 兼容。
+- `jaq` 作为自启动 worker 进程的打包、builtin 裁剪清单和与 jq 的特性差异；建议 v0.1 只发外部 `jq` 引擎，`jaq` 作为可选后续引擎。
+- secret 使用 TOML 明文、单独 0600 文件还是 systemd credential。
+- egress 探测端点默认值、隐私影响和超时/缓存策略。
+- 是否需要配置热加载（SIGHUP）以及 reload 时允许多少次失败回退。
