@@ -45,5 +45,12 @@ jobs:
         run: cargo test --locked
       - name: Build release
         run: cargo build --release --locked
-      - name: Validate example config
-        run: ./target/release/ipclue --config etc/ipclue/config.toml --validate-only
+      - name: Validate example configs
+        run: |
+          for f in etc/ipclue/config.toml docs/examples/*.toml; do
+            ./target/release/ipclue --config "$f" --validate-only
+          done
+      - name: Validate package version matches CHANGELOG
+        run: |
+          cargo_version="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/^version = "([^"]+)"/\1/')"
+          python3 scripts/extract_changelog.py "v$cargo_version" > /dev/null

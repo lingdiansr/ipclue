@@ -14,6 +14,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Validate release tag and extract notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::release tag must look like vX.Y.Z, got $TAG"
+            exit 1
+          fi
+          cargo_version="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/^version = "([^"]+)"/\1/')"
+          if [[ "$cargo_version" != "$version" ]]; then
+            echo "::error::Cargo.toml version ($cargo_version) does not match tag ($TAG)"
+            exit 1
+          fi
+          python3 scripts/extract_changelog.py "$TAG" > release-notes.md
+          echo "prepared release-notes.md ($(wc -l < release-notes.md) lines)"
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           components: rustfmt, clippy
@@ -52,14 +69,17 @@ jobs:
           install -Dm644 etc/systemd/ipclue.service "dist/${name}/etc/systemd/ipclue.service"
           install -Dm644 dbus/org.freedesktop.GeoClue2.conf "dist/${name}/dbus/org.freedesktop.GeoClue2.conf"
           install -Dm644 dbus/org.freedesktop.GeoClue2.service "dist/${name}/dbus/org.freedesktop.GeoClue2.service"
-          install -m644 README.md LICENSE docs/design.md "dist/${name}/"
+          install -m644 README.md LICENSE CHANGELOG.md CONTRIBUTING.md SECURITY.md "dist/${name}/"
+          install -d "dist/${name}/docs/examples"
+          install -m644 docs/*.md "dist/${name}/docs/"
+          install -m644 docs/examples/*.toml "dist/${name}/docs/examples/"
           tar -C dist -czf "dist/${archive}" "${name}"
           (cd dist && sha256sum "${archive}" > "${archive}.sha256")
           ls -lh dist/
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: release-notes.md
           files: |
             dist/ipclue-*-x86_64-linux.tar.gz
             dist/ipclue-*-x86_64-linux.tar.gz.sha256

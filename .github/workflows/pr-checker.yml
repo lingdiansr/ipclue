@@ -1,0 +1,54 @@
+name: PR Check
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  conventional-commits:
+    name: Conventional commits
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const subjectPattern = /^(?:feat|fix|docs|style|refactor|perf|test|build|ci|chore|security|revert)(?:\([^()\s]+\))?!?: .+|^Revert ".*"$/;
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
+            const title = context.payload.pull_request.title;
+            const problems = [];
+
+            if (!subjectPattern.test(title)) {
+              problems.push(`PR title: ${title}`);
+            }
+
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              owner,
+              repo,
+              pull_number,
+              per_page: 100,
+            });
+
+            for (const item of commits) {
+              if (item.parents.length > 1) {
+                continue; // merge commits are not checked
+              }
+              const subject = item.commit.message.split("\n")[0];
+              if (!subjectPattern.test(subject)) {
+                problems.push(`${item.sha.slice(0, 7)} ${subject}`);
+              }
+            }
+
+            if (problems.length > 0) {
+              core.setFailed(
+                "提交/PR 标题须遵循 Conventional Commits（如 `feat: ...`、`fix(scope): ...`、`feat!: ...`）；" +
+                "破坏性变更请使用 `!` 或 `BREAKING CHANGE:` footer。\n\n" +
+                problems.join("\n")
+              );
+            } else {
+              core.info(`Checked PR title and ${commits.length} commit(s).`);
+            }

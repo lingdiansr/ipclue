@@ -1,0 +1,75 @@
+name: Prepare Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.3.3)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  prepare:
+    name: Prepare release PR
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PR_TOKEN || secrets.GITHUB_TOKEN }}
+      - name: Normalize version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must look like MAJOR.MINOR.PATCH (e.g. 0.3.3)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Install git-cliff 2.14.2
+        run: |
+          set -euo pipefail
+          version=2.14.2
+          archive="git-cliff-${version}-x86_64-unknown-linux-gnu.tar.gz"
+          cd /tmp
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/orhun/git-cliff/releases/download/v${version}/${archive}"
+          curl -fsSL --retry 3 -o "$archive.sha512" \
+            "https://github.com/orhun/git-cliff/releases/download/v${version}/${archive}.sha512"
+          sha512sum -c "$archive.sha512"
+          tar xzf "$archive"
+          sudo install -m755 "git-cliff-${version}/git-cliff" /usr/local/bin/git-cliff
+          git-cliff --version
+      - name: Prepare release commit
+        run: python3 scripts/prepare_release.py "${{ steps.version.outputs.version }}"
+      - name: Create or update release pull request
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ secrets.RELEASE_PR_TOKEN || secrets.GITHUB_TOKEN }}
+          base: main
+          branch: release/v${{ steps.version.outputs.version }}
+          delete-branch: true
+          commit-message: "chore(release): prepare v${{ steps.version.outputs.version }}"
+          title: "chore(release): prepare v${{ steps.version.outputs.version }}"
+          add-paths: |
+            CHANGELOG.md
+            Cargo.toml
+            Cargo.lock
+          body: |
+            Automated release preparation for **v${{ steps.version.outputs.version }}**.
+
+            - `CHANGELOG.md`: git-cliff 生成的 `[${{ steps.version.outputs.version }}]` 段落（并入原 `[Unreleased]` 手工条目，`[Unreleased]` 清空）
+            - `Cargo.toml` / `Cargo.lock`: 版本号更新为 `${{ steps.version.outputs.version }}`
+            - compare 链接更新
+
+            合并本 PR 后，在合并提交上打 tag `v${{ steps.version.outputs.version }}` 并推送；Release 工作流会校验 tag 与 `Cargo.toml` 版本一致，并从 `CHANGELOG.md` 提取该版本段落作为 GitHub Release body。
+
+            > 若本 PR 未自动触发 CI/PR Check：请在仓库 Secrets 配置 `RELEASE_PR_TOKEN`（拥有 contents、pull-requests write 权限的 PAT），或手动对分支 `release/v${{ steps.version.outputs.version }}` 运行检查。
