@@ -1,0 +1,22 @@
+# 隐私配置：完全避免第三方 egress 探测。
+# source = "connection" 不使用 {ip}；同时清空 endpoints 列表，
+# 保证即使将来误配需要 {ip} 的 provider，也会直接失败而不是访问 ipify。
+
+[service]
+allowed_desktop_ids = ["xdg-desktop-portal"]
+allowed_uids = [1000]
+
+[ip]
+source = "connection"
+
+[ip.egress]
+endpoints_v4 = []
+endpoints_v6 = []
+
+[[providers]]
+preset = "beacondb"
+priority = 0
+
+[[providers]]
+preset = "reallyfreegeoip"
+priority = 1

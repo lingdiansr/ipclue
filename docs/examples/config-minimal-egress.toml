@@ -1,0 +1,10 @@
+# 最小 egress 配置：ipinfo 通过 {ip} 查询地理位置。
+# 优先使用本机公网接口地址；找不到时用默认 egress 端点探测。
+# 运行：ipclue --config docs/examples/config-minimal-egress.toml --validate-only
+
+[service]
+allowed_desktop_ids = ["dms"]
+
+[[providers]]
+preset = "ipinfo"
+priority = 0

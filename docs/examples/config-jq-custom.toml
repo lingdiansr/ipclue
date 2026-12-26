@@ -1,0 +1,35 @@
+# 自定义 jq provider：用内联 filter 把任意 JSON 响应映射为
+# {lat, lng, accuracy?, timestamp?, description?}。
+
+[service]
+allowed_desktop_ids = ["dms"]
+
+[ip]
+source = "egress"
+egress_ip_family = "ipv6"
+geolocation_family = "ipv4"
+
+[ip.egress]
+timeout_ms = 5000
+cache_ttl_secs = 3600
+endpoints_v4 = ["https://api.ipify.org"]
+endpoints_v6 = ["https://api6.ipify.org"]
+
+[[providers]]
+name = "ipinfo"
+priority = 0
+parser = "jq"
+url = "https://ipinfo.io/{ip}/json"
+method = "GET"
+timeout_ms = 15000
+cache_ttl_secs = 600
+negative_cache_ttl_secs = 60
+filter = '''
+  (.loc | split(",")) as $c
+  | {
+      lat: ($c[0] | tonumber),
+      lng: ($c[1] | tonumber),
+      accuracy: 5000,
+      description: .city
+    }
+'''
