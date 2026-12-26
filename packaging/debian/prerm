@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = remove ] || [ -z "${2:-}" ] || [ "$2" = "" ]; then
+  systemctl stop ipclue.service >/dev/null 2>&1 || true
+fi
+
+#DEBHELPER#
+
+exit 0

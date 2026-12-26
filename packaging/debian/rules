@@ -1,0 +1,24 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_clean:
+	rm -rf target
+
+override_dh_auto_configure:
+
+override_dh_auto_build:
+	cargo build --release --locked
+
+override_dh_auto_test:
+
+override_dh_auto_install:
+	install -Dm755 target/release/ipclue debian/tmp/usr/bin/ipclue
+	install -Dm640 etc/ipclue/config.toml debian/tmp/etc/ipclue/config.toml
+	install -d debian/tmp/etc/ipclue/presets
+	install -m644 etc/ipclue/presets/*.toml debian/tmp/etc/ipclue/presets/
+	install -Dm644 etc/systemd/ipclue.service debian/tmp/usr/lib/systemd/system/ipclue.service
+	install -Dm644 dbus/org.freedesktop.GeoClue2.conf debian/tmp/usr/share/dbus-1/system.d/org.freedesktop.GeoClue2.conf
+	install -Dm644 dbus/org.freedesktop.GeoClue2.service debian/tmp/usr/share/dbus-1/system-services/org.freedesktop.GeoClue2.service
+	install -Dm644 debian/ipclue.sysusers debian/tmp/usr/lib/sysusers.d/ipclue.conf

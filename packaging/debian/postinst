@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+  if command -v systemd-sysusers >/dev/null 2>&1; then
+    systemd-sysusers /usr/lib/sysusers.d/ipclue.conf >/dev/null 2>&1 || true
+  fi
+  if ! getent group ipclue >/dev/null 2>&1; then
+    groupadd --system ipclue >/dev/null 2>&1 || true
+  fi
+  if ! getent passwd ipclue >/dev/null 2>&1; then
+    useradd --system --gid ipclue --no-create-home --home-dir /var/lib/ipclue --shell /usr/sbin/nologin ipclue >/dev/null 2>&1 || true
+  fi
+  if [ -f /etc/ipclue/config.toml ] && getent group ipclue >/dev/null 2>&1; then
+    chown root:ipclue /etc/ipclue/config.toml
+    chmod 0640 /etc/ipclue/config.toml
+  fi
+  systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+#DEBHELPER#
+
+exit 0

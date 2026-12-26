@@ -82,6 +82,20 @@ python3 scripts/extract_changelog.py "v$cargo_version" > /dev/null
 3. 更新 `docs/providers.md` 的预设表与 [CHANGELOG.md](CHANGELOG.md) 的 Unreleased 段（若需要额外人工说明）。
 4. 运行测试确认 `etc/ipclue/presets/` 目录与内置列表一致，并用一份引用新预设的配置执行 `--validate-only`（需要 `[secrets]` 的预设同时验证缺失时报 `CONFIG_INVALID`、提供后通过）。
 
+## 发行版打包
+
+- 配方位置：`packaging/{arch,debian,rpm}/`、Nix `flake.nix` 与 `nix/`；说明见 [docs/packaging.md](docs/packaging.md)。
+- 打包模板使用 `@VERSION@` 占位符，Release 工作流从 tag 注入版本；不要手工在模板里写死版本号。
+- 本地验证：
+  ```bash
+  python3 -m unittest discover -s tests -p 'test_*.py'
+  packaging/scripts/build-arch.sh 0.3.4 dist
+  packaging/scripts/build-deb.sh 0.3.4 dist
+  packaging/scripts/build-rpm.sh 0.3.4 dist
+  nix build .#packages.x86_64-linux.ipclue
+  ```
+- 修改包内文件列表、systemd/D-Bus 安装路径或依赖时，同步更新 `docs/packaging.md`、`packaging/` 模板与 `tests/test_packaging.py`。
+
 ## 安全相关
 
 - 不要提交 API key、主机名、个人路径等敏感信息；示例与预设中的 secret 使用占位值。

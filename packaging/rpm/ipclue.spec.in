@@ -1,0 +1,72 @@
+Name:           ipclue
+Version:        @VERSION@
+Release:        1
+Summary:        GeoClue2-compatible IP location service
+License:        GPL-3.0-or-later
+URL:            https://github.com/lingdiansr/ipclue
+Source0:        %{name}-%{version}.tar.gz
+Source1:        ipclue.sysusers
+BuildRequires:  cargo
+BuildRequires:  rust
+BuildRequires:  gcc
+BuildRequires:  systemd-rpm-macros
+Requires:       jq >= 1.8.2
+Requires:       systemd
+Requires:       dbus
+Provides:       geoclue2 = %{version}-%{release}
+Conflicts:      geoclue2
+%global debug_package %{nil}
+
+%description
+ipclue provides the org.freedesktop.GeoClue2 D-Bus service using only IP
+geolocation, with configurable HTTP providers and jq expressions.
+
+%prep
+%setup -q
+
+%build
+cargo build --release --locked
+
+%install
+install -Dm755 target/release/ipclue %{buildroot}/usr/bin/ipclue
+install -Dm640 etc/ipclue/config.toml %{buildroot}/etc/ipclue/config.toml
+install -d %{buildroot}/etc/ipclue/presets
+install -m644 etc/ipclue/presets/*.toml %{buildroot}/etc/ipclue/presets/
+install -Dm644 etc/systemd/ipclue.service %{buildroot}/usr/lib/systemd/system/ipclue.service
+install -Dm644 dbus/org.freedesktop.GeoClue2.conf %{buildroot}/usr/share/dbus-1/system.d/org.freedesktop.GeoClue2.conf
+install -Dm644 dbus/org.freedesktop.GeoClue2.service %{buildroot}/usr/share/dbus-1/system-services/org.freedesktop.GeoClue2.service
+install -Dm644 %{SOURCE1} %{buildroot}/usr/lib/sysusers.d/ipclue.conf
+
+%post
+if [ $1 -eq 1 ]; then
+  if command -v systemd-sysusers >/dev/null 2>&1; then
+    systemd-sysusers /usr/lib/sysusers.d/ipclue.conf >/dev/null 2>&1 || :
+  fi
+  getent group ipclue >/dev/null 2>&1 || groupadd --system ipclue >/dev/null 2>&1 || :
+  getent passwd ipclue >/dev/null 2>&1 || useradd --system --gid ipclue --no-create-home --home-dir /var/lib/ipclue --shell /usr/sbin/nologin ipclue >/dev/null 2>&1 || :
+fi
+chown root:ipclue /etc/ipclue/config.toml >/dev/null 2>&1 || :
+chmod 0640 /etc/ipclue/config.toml >/dev/null 2>&1 || :
+systemctl daemon-reload >/dev/null 2>&1 || :
+systemctl try-restart ipclue.service >/dev/null 2>&1 || :
+
+%preun
+if [ $1 -eq 0 ]; then
+  systemctl stop ipclue.service >/dev/null 2>&1 || :
+fi
+
+%postun
+systemctl daemon-reload >/dev/null 2>&1 || :
+
+%files
+%doc README.md CHANGELOG.md SECURITY.md
+%license LICENSE
+/usr/bin/ipclue
+%attr(0640,root,root) %config(noreplace) /etc/ipclue/config.toml
+%config(noreplace) /etc/ipclue/presets/*.toml
+/usr/lib/systemd/system/ipclue.service
+/usr/lib/sysusers.d/ipclue.conf
+/usr/share/dbus-1/system.d/org.freedesktop.GeoClue2.conf
+/usr/share/dbus-1/system-services/org.freedesktop.GeoClue2.service
+
+%changelog

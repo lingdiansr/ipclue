@@ -1,0 +1,18 @@
+Source: ipclue
+Section: net
+Priority: optional
+Maintainer: lingdianshiren <ldsrwu@foxmail.com>
+Build-Depends: debhelper-compat (= 13), cargo, rustc
+Standards-Version: 4.6.2
+Homepage: https://github.com/lingdiansr/ipclue
+Rules-Requires-Root: no
+
+Package: ipclue
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, jq (>= 1.8.2), systemd, dbus
+Conflicts: geoclue-2.0
+Replaces: geoclue-2.0
+Provides: geoclue-2.0
+Description: GeoClue2-compatible IP location service
+ ipclue provides the org.freedesktop.GeoClue2 D-Bus service using only IP
+ geolocation, with configurable HTTP providers and jq expressions.

@@ -40,6 +40,7 @@ cargo test
 | [Provider 与解析器](docs/providers.md) | 原生解析器、jq 输出契约、内置预设 |
 | [安全模型](docs/security.md) | 威胁模型、jq 进程边界、资源上限、secret 与日志约束 |
 | [部署与共存](docs/deployment.md) | systemd/D-Bus 安装、与原 GeoClue 共存、卸载回退 |
+| [发行版打包](docs/packaging.md) | Arch/Debian/RPM/Nix 配方、Release 产物、本地构建 |
 | [测试与验收](docs/testing.md) | 测试布局、检查命令、E2E 探针、验收清单 |
 | [配置示例](docs/examples/) | 可直接通过 `--validate-only` 的配置样例 |
 

@@ -9,12 +9,15 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build and publish release
+  validate:
+    name: Validate release tag and notes
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Validate release tag and extract notes
+        id: meta
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -30,7 +33,19 @@ jobs:
             exit 1
           fi
           python3 scripts/extract_changelog.py "$TAG" > release-notes.md
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "prepared release-notes.md ($(wc -l < release-notes.md) lines)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipclue-release-notes
+          path: release-notes.md
+
+  build-tarball:
+    name: Test and build release tarball
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           components: rustfmt, clippy
@@ -76,10 +91,151 @@ jobs:
           tar -C dist -czf "dist/${archive}" "${name}"
           (cd dist && sha256sum "${archive}" > "${archive}.sha256")
           ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipclue-tarball
+          path: dist/ipclue-*-x86_64-linux.tar.gz*
+
+  package-arch:
+    name: Build Arch package (.pkg.tar.zst)
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Arch package
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          docker run --rm -e VERSION="$VERSION" -v "$PWD:/workspace:ro" -w /workspace archlinux:latest bash -euxc '
+            {
+              pacman -Syu --noconfirm --needed base-devel rust jq
+              useradd --create-home builder
+              rm -rf /tmp/build /tmp/out
+              mkdir -p /tmp/build /tmp/out
+              cp -a /workspace/. /tmp/build/
+              chown -R builder:builder /tmp/build /tmp/out
+              su builder -c "cd /tmp/build && packaging/scripts/build-arch.sh $VERSION /tmp/out"
+            } >&2
+            tar -C /tmp/out -cf - .
+          ' | tar -C dist -xf -
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipclue-arch
+          path: dist/*.pkg.tar.zst
+
+  package-deb:
+    name: Build Debian package (.deb)
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Install Debian build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y debhelper dpkg-dev fakeroot
+      - name: Build Debian package
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          packaging/scripts/build-deb.sh "$VERSION" dist
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipclue-deb
+          path: dist/*.deb
+
+  package-rpm:
+    name: Build RPM package (.rpm)
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build RPM package
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          docker run --rm -e VERSION="$VERSION" -v "$PWD:/workspace:ro" -w /workspace fedora:latest bash -euxc '
+            {
+              dnf install -y rpm-build cargo rust gcc systemd-rpm-macros tar gzip
+              rm -rf /tmp/build /tmp/out
+              mkdir -p /tmp/build /tmp/out
+              cp -a /workspace/. /tmp/build/
+              cd /tmp/build
+              packaging/scripts/build-rpm.sh "$VERSION" /tmp/out
+            } >&2
+            tar -C /tmp/out -cf - .
+          ' | tar -C dist -xf -
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipclue-rpm
+          path: dist/*.rpm
+
+  package-nix:
+    name: Build Nix package
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Build Nix package and check module
+        run: |
+          set -euo pipefail
+          nix build .#packages.x86_64-linux.ipclue --print-build-logs
+          nix eval .#nixosModules.default --apply 'm: if builtins.isFunction m then "module-ok" else throw "module is not a function"'
+
+  publish:
+    name: Publish GitHub release
+    needs:
+      - validate
+      - build-tarball
+      - package-arch
+      - package-deb
+      - package-rpm
+      - package-nix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ipclue-release-notes
+          path: .
+      - uses: actions/download-artifact@v4
+        with:
+          name: ipclue-tarball
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: ipclue-arch
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: ipclue-deb
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: ipclue-rpm
+          path: dist
+      - name: Generate package checksums
+        run: |
+          set -euo pipefail
+          for f in dist/ipclue-*-x86_64-linux.tar.gz dist/*.pkg.tar.zst dist/*.deb dist/*.rpm; do
+            [ -f "$f" ] || continue
+            sha256sum "$f" > "$f.sha256"
+          done
+          ls -lh dist/
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
           body_path: release-notes.md
           files: |
-            dist/ipclue-*-x86_64-linux.tar.gz
-            dist/ipclue-*-x86_64-linux.tar.gz.sha256
+            dist/*

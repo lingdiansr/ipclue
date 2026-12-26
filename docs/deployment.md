@@ -13,6 +13,8 @@
 | `dbus/org.freedesktop.GeoClue2.conf` | `dbus/org.freedesktop.GeoClue2.conf` | `/usr/share/dbus-1/system.d/org.freedesktop.GeoClue2.conf` |
 | `dbus/org.freedesktop.GeoClue2.service` | `dbus/org.freedesktop.GeoClue2.service` | `/usr/share/dbus-1/system-services/org.freedesktop.GeoClue2.service` |
 
+发行版包（Arch `.pkg.tar.zst`、Debian `.deb`、RPM、Nix flake/module）的构建配方与包内路径见 [发行版打包](packaging.md)。发行版包把服务单元安装到 `/usr/lib/systemd/system/ipclue.service`，其余配置与 D-Bus 文件路径与下表一致。
+
 ## 2. 安装步骤
 
 以下命令以 root 执行，在仓库 checkout 中直接使用 `target/release/ipclue`；若使用发布 tarball，把命令中的该路径替换为解包目录下的 `bin/ipclue`。

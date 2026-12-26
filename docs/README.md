@@ -10,12 +10,13 @@
 | [Provider 与解析器](providers.md) | 原生解析器、jq 输出契约、内置预设、添加 provider | 用户、贡献者 |
 | [安全模型](security.md) | 威胁模型、jq 进程边界、资源上限、secret 处理与日志脱敏 | 部署者、安全评审 |
 | [部署与共存](deployment.md) | 安装步骤、systemd/D-Bus 配置、与原 GeoClue 共存、回退 | 部署者、打包者 |
+| [发行版打包](packaging.md) | Arch/Debian/RPM/Nix 配方、Release 产物、本地构建 | 打包者、维护者 |
 | [测试与验收](testing.md) | 测试布局、运行命令、E2E 探针、验收 checklist | 贡献者 |
 | [配置示例](examples/) | 可直接通过 `--validate-only` 的配置样例 | 用户 |
 
 阅读路径：
 
-- **只想用**：根目录 [README](../README.md) → [配置参考](configuration.md) → [配置示例](examples/) → [部署与共存](deployment.md)。
+- **只想用**：根目录 [README](../README.md) → [配置参考](configuration.md) → [配置示例](examples/) → [部署与共存](deployment.md) → [发行版打包](packaging.md)。
 - **接入客户端**：→ [D-Bus API](dbus-api.md)。
 - **改代码**：→ [架构与算法](architecture.md) → [Provider 与解析器](providers.md) → [测试与验收](testing.md) → [CONTRIBUTING](../CONTRIBUTING.md)。
 - **审安全**：→ [安全模型](security.md)。

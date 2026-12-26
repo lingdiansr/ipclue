@@ -52,6 +52,6 @@ jobs:
           done
       - name: Validate package version matches CHANGELOG
         run: |
-          python3 -m unittest discover -s tests -p 'test_release.py'
+          python3 -m unittest discover -s tests -p 'test_*.py'
           cargo_version="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/^version = "([^"]+)"/\1/')"
           python3 scripts/extract_changelog.py --check-latest "v$cargo_version" > /dev/null

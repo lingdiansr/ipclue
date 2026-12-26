@@ -25,7 +25,7 @@ cargo_version="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/^version = "([^"]
 python3 scripts/extract_changelog.py "v$cargo_version" > /dev/null
 ```
 
-CI（`.github/workflows/ci.yml`）执行同样的顺序：安装 `jq 1.8.2` 与 `dbus`，然后 fmt、clippy、test、release build，校验 `etc/ipclue/config.toml` 与 `docs/examples/*.toml`，并校验 `Cargo.toml` 版本与 `CHANGELOG.md` 最新已发布段落一致；PR 还会运行 `.github/workflows/pr-checker.yml` 校验 Conventional Commits。发版流程见 [CONTRIBUTING](../CONTRIBUTING.md#发版流程)。
+CI（`.github/workflows/ci.yml`）执行同样的顺序：安装 `jq 1.8.2` 与 `dbus`，然后 fmt、clippy、test、release build，校验 `etc/ipclue/config.toml` 与 `docs/examples/*.toml`，运行 `tests/test_*.py`（含打包模板静态检查），并校验 `Cargo.toml` 版本与 `CHANGELOG.md` 最新已发布段落一致；PR 还会运行 `.github/workflows/pr-checker.yml` 校验 Conventional Commits。发版流程见 [CONTRIBUTING](../CONTRIBUTING.md#发版流程)。
 
 ## 3. 测试布局
 
@@ -38,6 +38,7 @@ CI（`.github/workflows/ci.yml`）执行同样的顺序：安装 `jq 1.8.2` 与 
 | `tests/e2e/mock_provider.py` | 本地 mock provider：`--bind`（默认 `127.0.0.1`）、`--port`（默认 `18080`）、`--file`（默认同目录 `geolocate.json`） |
 | `tests/e2e/portal_probe.py` | 从主机会话或 Flatpak 调用 `org.freedesktop.portal.Location.Start`，等待 `Response` 与 `LocationUpdated`，校验 vardict 含 `Latitude`/`Longitude`/`Accuracy` |
 | `tests/e2e/geolocate.json` | mock provider 返回的 Ichnaea 响应样例 |
+| `tests/test_release.py` / `tests/test_packaging.py` | 发版脚本/workflow 条件与打包模板、脚本语法、source tarball 布局检查 |
 
 E2E 探针用法：
 
