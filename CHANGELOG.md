@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-26
+
+### Fixed
+
+- resolve review findings across GeoClue, lifecycle, and release checks
+
 ## [0.3.3] - 2026-12-26
 
 ### Added
@@ -68,7 +74,8 @@
 - provider 与 D-Bus 集成测试。
 - GPL-3.0-or-later 许可证与 GitHub Actions CI/发布工作流。
 
-[Unreleased]: https://github.com/lingdiansr/ipclue/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/lingdiansr/ipclue/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/lingdiansr/ipclue/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/lingdiansr/ipclue/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/lingdiansr/ipclue/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/lingdiansr/ipclue/compare/v0.3.0...v0.3.1
