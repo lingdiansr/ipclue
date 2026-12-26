@@ -992,6 +992,7 @@ gmaps = """#,
 
             [secrets]
             gmaps = "test-key"
+            positon = "test-key"
         "#;
         let expected = [
             ("ipinfo", "jq"),

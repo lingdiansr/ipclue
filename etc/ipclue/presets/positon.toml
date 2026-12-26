@@ -1,7 +1,7 @@
-# Positon：GeoClue2 Ichnaea URL（使用发行版公开 key）；使用 IPv4 连接。
+# Positon：GeoClue2 Ichnaea URL；通过 [secrets].positon 提供 API key；使用 IPv4 连接。
 name = "positon"
 profile = "ichnaea"
-url = "https://api.positon.xyz/v1/geolocate?key=REDACTED_POSITON_API_KEY"
+url = "https://api.positon.xyz/v1/geolocate?key={positon}"
 source = "connection"
 geolocation_family = "ipv4"
 timeout_ms = 10000

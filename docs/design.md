@@ -171,12 +171,12 @@ filter = '''...'''                    # 内联表达式，或使用 filter_file 
 |---|---|---|---|
 | `ipinfo` | `jq`，`egress_ip_family=ipv6`，`geolocation_family=ipv4` | `https://ipinfo.io/{ip}/json` | 显式 `{ip}` 查询，IPv6 获取出口 + IPv4 HTTP（ipinfo.io 无 AAAA），解析 `.loc`/`.city` |
 | `beacondb` | `ichnaea`，`geolocation_family=ipv4` | `https://api.beacondb.net/v1/geolocate` | GeoClue2 Ichnaea 兼容接口，固定 IPv4 连接 |
-| `positon` | `ichnaea`，`geolocation_family=ipv4` | `https://api.positon.xyz/v1/geolocate?key=…` | GeoClue2 Ichnaea URL，使用发行版公开 key，固定 IPv4 连接 |
+| `positon` | `ichnaea`，`geolocation_family=ipv4` | `https://api.positon.xyz/v1/geolocate?key={positon}` | GeoClue2 Ichnaea URL，需 `[secrets].positon` 提供 `{positon}`，固定 IPv4 连接 |
 | `reallyfreegeoip` | `jq`，`geolocation_family=ipv4` | `https://reallyfreegeoip.org/json/` | 解析 `.latitude/.longitude/.city`，固定 IPv4 连接 |
 | `gmaps` | `gmaps`，`geolocation_family=ipv4` | `https://www.googleapis.com/geolocation/v1/geolocate?key={gmaps}` | gmaps 原生解析，需 `[secrets].gmaps` 提供 `{gmaps}` |
 | `ip-api-com` | `jq`，`geolocation_family=ipv4` | `http://ip-api.com/json/` | DMS IpClient 接口，解析 `.lat`/`.lon`/`.city`，固定 IPv4 connection |
 
-`gmaps` 预设引用 `{gmaps}`，没有 `[secrets].gmaps` 时与其他模板变量缺失一样在启动校验失败。预设的显式覆盖测试必须覆盖 `name`、两个 family 字段、`priority`、`source` 等；`preset` 字段在展开后不进入 `RawProvider`。
+`gmaps` 预设引用 `{gmaps}`、`positon` 预设引用 `{positon}`，缺少对应 `[secrets]` 项时与其他模板变量缺失一样在启动校验失败。预设的显式覆盖测试必须覆盖 `name`、两个 family 字段、`priority`、`source` 等；`preset` 字段在展开后不进入 `RawProvider`。
 
 原生解析器由 Rust `serde` 结构实现，不经过 jq 子进程：
 

@@ -145,7 +145,7 @@ priority = 1
 |---|---|---|
 | `ipinfo` | `https://ipinfo.io/{ip}/json` | `jq`；显式 `{ip}` 查询；`egress_ip_family="ipv6"` + `geolocation_family="ipv4"`（ipinfo.io 无 AAAA）；解析 `.loc`/`.city` |
 | `beacondb` | `https://api.beacondb.net/v1/geolocate` | `ichnaea` 原生解析；固定 `geolocation_family="ipv4"` |
-| `positon` | `https://api.positon.xyz/v1/geolocate?key=…` | `ichnaea` 原生解析；URL 使用发行版公开 key；固定 `geolocation_family="ipv4"` |
+| `positon` | `https://api.positon.xyz/v1/geolocate?key={positon}` | `ichnaea` 原生解析；需要在 `[secrets]` 中声明 `positon` 模板变量；固定 `geolocation_family="ipv4"` |
 | `reallyfreegeoip` | `https://reallyfreegeoip.org/json/` | `jq` 解析 `.latitude`/`.longitude`/`.city`；固定 `geolocation_family="ipv4"` |
 | `gmaps` | `https://www.googleapis.com/geolocation/v1/geolocate?key={gmaps}` | `gmaps` 原生解析；需要在 `[secrets]` 中声明 `gmaps` 模板变量 |
 | `ip-api-com` | `http://ip-api.com/json/` | DMS IpClient 使用的接口；`jq` 解析 `.lat`/`.lon`/`.city`；固定 `geolocation_family="ipv4"` |
