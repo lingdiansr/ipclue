@@ -111,7 +111,7 @@ allow_private = false
 ignored_interfaces = ["lo", "tailscale*", "tun*", "docker*", "veth*"]
 
 [ip.egress]
-timeout_ms = 3000
+timeout_ms = 5000
 cache_ttl = 3600
 endpoints_v4 = ["https://api.ipify.org"]
 endpoints_v6 = ["https://api6.ipify.org"]
@@ -122,6 +122,14 @@ endpoints_v6 = ["https://api6.ipify.org"]
 - `egress`（默认，**获取出口 IP 地址**）：解析 `{ip}` 时优先按 provider `egress_ip_family`（默认继承 `[ip].egress_ip_family`）与 `ignored_interfaces` 从本机接口选择符合条件的公网地址（私网、CGNAT、ULA、link-local、loopback、多播及文档/特殊保留段均排除；`allow_private` 不影响本机公网快捷路径）；找到即直接使用，不访问 egress endpoint、不写探测缓存。找不到时再按 `egress_ip_family` 请求对应 endpoint（IPv4 endpoint 必须只能经 IPv4，IPv6 endpoint 必须只能经 IPv6；`auto` 先 IPv4 后 IPv6），从响应文本或 JSON 中解析 IP，按 `allow_private` 校验后缓存 `cache_ttl` 秒；端点顺序尝试与失败回退、single-flight 保持现有行为。探测失败按 provider 失败处理，不返回除 `IP_SOURCE_UNAVAILABLE` 外的任意内容。
 - `connection`：不解析 `{ip}`；请求 URL 中不得出现 `{ip}`，定位结果由目标 API 根据连接源地址推断。
 - **获取 IP 地理位置**：无论 `egress` 或 `connection`，provider 的 HTTP 请求/DNS 解析与 URL 字面量协议族检查始终使用 provider `geolocation_family`（默认继承 `[ip].geolocation_family`），不借用 `egress_ip_family`。因此可用 `egress_ip_family="ipv6"` 获取 IPv6 出口地址，同时用 `geolocation_family="ipv4"` 通过 IPv4 访问只有 A 记录的定位 API。
+
+**egress 探测最终策略**（已定案）：
+
+- 默认端点保持 `https://api.ipify.org`（IPv4）与 `https://api6.ipify.org`（IPv6），HTTPS；可逐 family 覆盖 endpoints 列表，列表内按顺序回退，每个 endpoint 独立超时。
+- 默认 `timeout_ms = 5000`（单次 endpoint 探测；provider 的 HTTP 超时独立，建议 provider `timeout_ms` ≥ egress `timeout_ms`）；`cache_ttl = 3600` 秒。
+- 仅按 family 缓存**成功**的探测结果（`HashMap<family, (Instant, IpAddr)>`），命中缓存不再发起 endpoint 请求；**失败不写负缓存**，下一次 provider 刷新会重试（刷新频率受 provider/refetch 间隔约束）。并发探测由按 family 的 single-flight 锁合并。
+- 本机存在可用公网地址时直接使用、不探测 endpoint；`source = "connection"` 或不含 `{ip}` 的 provider 永不触发探测。`allow_private` 默认 `false`，仅影响 endpoint 返回地址校验，不影响本机公网快捷路径。
+- 隐私影响已明确：默认 ipify 端点会看到本机公网 IP 和探测时间；缓存成功后每 family 每小时最多一次请求，失败重试受 provider 刷新周期限制。希望完全避免第三方探测时使用 `source = "connection"`/本机公网地址，或把 `[ip.egress]` endpoints 指向自建回显服务（可设置空列表以在无本机公网地址时直接失败）。
 
 ### 3.3 Provider 定义
 
@@ -362,7 +370,3 @@ WantedBy=multi-user.target
    - 解析 `.loc` 得到示例城市坐标 `23.4567,89.0123`。
 3. 用原版 DMS 验证 `location.getState` 返回正确经纬度，日志无 QML/服务错误。
 4. 用 IPv4/IPv6 切换、清空/无效响应和不可达 provider 验证回退与缓存行为。
-
-## 10. 待决问题
-
-- egress 探测端点默认值、隐私影响和超时/缓存策略。

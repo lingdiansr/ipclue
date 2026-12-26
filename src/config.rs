@@ -17,7 +17,7 @@ const DEFAULT_MAX_REDIRECTS: usize = 2;
 const DEFAULT_ACCURACY: f64 = 25_000.0;
 const DEFAULT_MAX_STALE_SECS: u64 = 3_600;
 const DEFAULT_REFRESH_SECS: u64 = 600;
-const DEFAULT_EGRESS_TIMEOUT_MS: u64 = 3_000;
+const DEFAULT_EGRESS_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_EGRESS_CACHE_TTL_SECS: u64 = 3_600;
 const DEFAULT_AGENT_AUTHORIZE_TIMEOUT_SECS: u64 = 60;
 
@@ -1130,6 +1130,24 @@ gmaps = """#,
         let err = Config::from_toml_str(conflicting_filter).unwrap_err();
         assert_eq!(err.kind(), "CONFIG_INVALID");
         assert!(err.to_string().contains("mutually exclusive"), "{err}");
+    }
+
+    #[test]
+    fn egress_policy_defaults_are_finalized() {
+        let toml = r#"
+            [service]
+            allow_all_desktop_ids = true
+            [[providers]]
+            name = "c"
+            url = "https://example.test/"
+            profile = "ichnaea"
+        "#;
+        let cfg = Config::from_toml_str(toml).unwrap();
+        assert_eq!(cfg.ip.egress.timeout_ms, 5_000);
+        assert_eq!(cfg.ip.egress.cache_ttl_secs, 3_600);
+        assert_eq!(cfg.ip.egress.endpoints_v4, vec!["https://api.ipify.org"]);
+        assert_eq!(cfg.ip.egress.endpoints_v6, vec!["https://api6.ipify.org"]);
+        assert!(!cfg.ip.allow_private);
     }
 
     #[test]

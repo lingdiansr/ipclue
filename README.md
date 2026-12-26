@@ -180,6 +180,7 @@ priority = 1
 说明：
 
 - `{ip}` 只能由 IP 选择层解析后填入，不把任意未经校验的内容拼进 URL。
+- **egress 探测策略**：默认端点 `https://api.ipify.org`（v4）/ `https://api6.ipify.org`（v6），单 endpoint 超时 5000ms，成功结果按协议族缓存 3600s（失败不缓存、按 provider 刷新重试，并发 single-flight）。仅当 provider 使用 `{ip}`、`source = "egress"` 且本机没有可用公网地址时才访问 endpoint；本机公网地址可用时直接使用、不产生外部探测。默认端点会看到本机公网 IP 与探测时间；可用 `source = "connection"`、把 endpoint 换成自建回显服务，或设置空 endpoint 列表来完全避免第三方探测。
 - `profile = "ichnaea"` / `parser = "ichnaea"`：Rust 原生处理 Ichnaea geolocate 响应 `{"location":{"lat","lng"},"accuracy"}`；`profile` 同时预填 `POST`、`{"considerIp":true}` 和 `Content-Type: application/json`。
 - `profile = "gmaps"` / `parser = "gmaps"`：Rust 原生处理 Google Geolocation 响应 `{"location":{"lat","lng"},"accuracy"}` 及 `{"error":{...}}` 错误对象；`profile` 同样预填 POST JSON 请求。
 - 其他任意 JSON API 必须使用 `parser = "jq"`；使用外部 `jq`（要求 ≥ 1.8.2）。过滤器读取响应 JSON，输出统一为 `{lat, lng, accuracy?, timestamp?, description?}`。非 JSON 响应 API 不在支持范围。

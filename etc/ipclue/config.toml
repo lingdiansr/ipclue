@@ -21,7 +21,7 @@ allow_private = false
 ignored_interfaces = ["lo", "tailscale*", "tun*", "docker*", "veth*"]
 
 [ip.egress]
-timeout_ms = 3000
+timeout_ms = 5000
 cache_ttl_secs = 3600
 endpoints_v4 = ["https://api.ipify.org"]
 endpoints_v6 = ["https://api6.ipify.org"]
