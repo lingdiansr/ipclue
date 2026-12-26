@@ -72,11 +72,18 @@ class PackagingTemplateTests(unittest.TestCase):
             self.assertIn("ipclue-0.3.4/packaging/arch/PKGBUILD.in", names)
             self.assertFalse(any("/.git/" in name or "/target/" in name for name in names))
 
-    def test_debian_install_lists_every_preset(self) -> None:
-        install = (PACKAGING / "debian" / "install").read_text()
-        presets = sorted(path.name for path in (ROOT / "etc" / "ipclue" / "presets").glob("*.toml"))
-        for preset in presets:
-            self.assertIn(f"etc/ipclue/presets/{preset}", install)
+    def test_debian_rules_install_paths(self) -> None:
+        rules = (PACKAGING / "debian" / "rules").read_text()
+        for path in [
+            "debian/ipclue/usr/bin/ipclue",
+            "debian/ipclue/etc/ipclue/config.toml",
+            "debian/ipclue/etc/ipclue/presets/",
+            "debian/ipclue/usr/lib/systemd/system/ipclue.service",
+            "debian/ipclue/usr/lib/sysusers.d/ipclue.conf",
+            "debian/ipclue/usr/share/dbus-1/system.d/org.freedesktop.GeoClue2.conf",
+            "debian/ipclue/usr/share/dbus-1/system-services/org.freedesktop.GeoClue2.service",
+        ]:
+            self.assertIn(path, rules)
 
     def test_release_workflow_publishes_distro_packages(self) -> None:
         text = (ROOT / ".github" / "workflows" / "release.yml").read_text()
