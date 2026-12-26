@@ -366,4 +366,3 @@ WantedBy=multi-user.target
 ## 10. 待决问题
 
 - egress 探测端点默认值、隐私影响和超时/缓存策略。
-- 是否需要配置热加载（SIGHUP）以及 reload 时允许多少次失败回退。
