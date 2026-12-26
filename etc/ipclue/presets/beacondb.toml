@@ -1,6 +1,4 @@
-# BeaconDB（GeoClue2 Ichnaea 兼容接口）。
-# 实测（test-host）：IPv4 correct（示例城市 12.3456,78.9012），IPv6 错误（示例城市 39.9997,116.326）；
-# 因此预设固定 geolocation_family = "ipv4"。
+# BeaconDB：GeoClue2 Ichnaea 兼容接口；使用 IPv4 连接。
 name = "beacondb"
 profile = "ichnaea"
 url = "https://api.beacondb.net/v1/geolocate"

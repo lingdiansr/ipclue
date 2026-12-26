@@ -4,7 +4,14 @@
 
 ## 状态
 
-当前为 **v0.3.1（已实现）**：`ichnaea` / `gmaps` / 外部 `jq` 解析、任意 JSON API 配置、内置 provider 预设（ipinfo/beacondb/positon/reallyfreegeoip/gmaps/ip-api-com，随包分发）、IP 选择（egress/connection，默认 egress 且本机公网地址优先）、拆分后的 `egress_ip_family`（获取出口 IP 地址）与 `geolocation_family`（获取 IP 地理位置）、HTTP provider 回退与缓存、GeoClue2 `Manager` / `Client` / `Location` D-Bus 服务、`GetClient` 按 peer 复用与 `CreateClient`/`DeleteClient`、peer 断连回收、`AddAgent` 与 `AuthorizeApp`/`MaxAccuracyLevel` 授权、`xdg-desktop-portal` 兼容（Flatpak 应用经 portal 使用位置，直连系统总线时按 cgroup 解析应用 ID）、systemd 与 D-Bus 配置示例。
+当前实现已包含：
+
+- `ichnaea` / `gmaps` / 外部 `jq` 解析，以及任意 JSON API 配置；内置 provider 预设（`ipinfo`、`beacondb`、`positon`、`reallyfreegeoip`、`gmaps`、`ip-api-com`）随包分发；
+- IP 选择：`egress`（默认，本机公网地址优先）与 `connection`，并拆分 `egress_ip_family`（获取出口 IP 地址）与 `geolocation_family`（获取 IP 地理位置）；
+- HTTP provider 回退、缓存、负缓存、single-flight 与 stale 回退；
+- GeoClue2 `Manager` / `Client` / `Location` D-Bus 服务，`GetClient` 按 peer 复用与 `CreateClient`/`DeleteClient`，peer 断连回收，`AddAgent` 与 `AuthorizeApp`/`MaxAccuracyLevel` 授权；
+- `xdg-desktop-portal` 兼容（Flatpak 应用经 portal 使用位置，直连系统总线时按 cgroup 解析应用 ID）；
+- systemd 与 D-Bus 配置示例。
 
 行为契约以本文和 [设计文档](docs/design.md) 为准。
 
@@ -98,58 +105,26 @@ egress_ip_family = "ipv6"   # 获取出口 IP 地址协议族：auto | ipv4 | ip
 geolocation_family = "ipv4" # 获取 IP 地理位置协议族（HTTP/DNS）：auto | ipv4 | ipv6
 allow_private = false
 
-[[providers]]
-name = "ipinfo"
-url = "https://ipinfo.io/{ip}/json"
-method = "GET"
-egress_ip_family = "ipv6"
-geolocation_family = "ipv4"
+[ip.egress]
 timeout_ms = 5000
-cache_ttl = 600
-parser = "jq"
-filter = '''
-  .loc | split(",") | {
-    lat: .[0] | tonumber,
-    lng: .[1] | tonumber,
-    accuracy: 5000
-  }
-'''
+cache_ttl_secs = 3600
+endpoints_v4 = ["https://api.ipify.org"]
+endpoints_v6 = ["https://api6.ipify.org"]
 
-[[providers]]
-name = "ipinfo-connection"
-url = "https://ipinfo.io/json"
-method = "GET"
-source = "connection"
-geolocation_family = "ipv4"
-timeout_ms = 5000
-cache_ttl = 600
-parser = "jq"
-filter = '''
-  .loc | split(",") | {
-    lat: .[0] | tonumber,
-    lng: .[1] | tonumber,
-    accuracy: 5000
-  }
-'''
-
-[[providers]]
-name = "beacondb"
-profile = "ichnaea"          # Rust 原生 POST {"considerIp":true} + parser=ichnaea
-url = "https://api.beacondb.net/v1/geolocate"
-timeout_ms = 5000
-cache_ttl = 600
-
-[[providers]]
-name = "gmaps"
-profile = "gmaps"            # Rust 原生 POST {"considerIp":true} + parser=gmaps
-url = "https://www.googleapis.com/geolocation/v1/geolocate?key={gmaps}"
-timeout_ms = 5000
-cache_ttl = 600
-```
-
-```toml
 [secrets]
 gmaps = "…"
+
+[[providers]]
+preset = "ipinfo"
+priority = 0
+
+[[providers]]
+preset = "beacondb"
+priority = 1
+
+[[providers]]
+preset = "gmaps"
+priority = 2
 ```
 
 ### 预设 provider 配置（随包分发）
@@ -166,14 +141,14 @@ preset = "beacondb"
 priority = 1
 ```
 
-| preset | API | 说明 / test-host 实测 |
+| preset | API | 说明 |
 |---|---|---|
-| `ipinfo` | `https://ipinfo.io/{ip}/json` | 默认 `egress_ip_family="ipv6"` + `geolocation_family="ipv4"`，返回 `23.4567,89.0123`（示例城市，正确） |
-| `beacondb` | `https://api.beacondb.net/v1/geolocate` | `ichnaea`，固定 IPv4；IPv4 返回 `12.3456,78.9012` 正确，IPv6 会误判示例城市 |
-| `positon` | `https://api.positon.xyz/v1/geolocate?key=…` | `ichnaea`，使用发行版公开 key；test-host 上 IPv4/IPv6 均误判示例城市 |
-| `reallyfreegeoip` | `https://reallyfreegeoip.org/json/` | jq 解析 `.latitude/.longitude/.city`；test-host 上连接超时 |
-| `gmaps` | `https://www.googleapis.com/geolocation/v1/geolocate?key={gmaps}` | `gmaps` profile；必须先在 `[secrets]` 配置有效 `gmaps` key |
-| `ip-api-com` | `http://ip-api.com/json/` | DMS IpClient 使用的 API；IPv4 connection 正确，显式 IPv6 会误判示例城市 |
+| `ipinfo` | `https://ipinfo.io/{ip}/json` | `jq`；显式 `{ip}` 查询；`egress_ip_family="ipv6"` + `geolocation_family="ipv4"`（ipinfo.io 无 AAAA）；解析 `.loc`/`.city` |
+| `beacondb` | `https://api.beacondb.net/v1/geolocate` | `ichnaea` 原生解析；固定 `geolocation_family="ipv4"` |
+| `positon` | `https://api.positon.xyz/v1/geolocate?key=…` | `ichnaea` 原生解析；URL 使用发行版公开 key；固定 `geolocation_family="ipv4"` |
+| `reallyfreegeoip` | `https://reallyfreegeoip.org/json/` | `jq` 解析 `.latitude`/`.longitude`/`.city`；固定 `geolocation_family="ipv4"` |
+| `gmaps` | `https://www.googleapis.com/geolocation/v1/geolocate?key={gmaps}` | `gmaps` 原生解析；需要在 `[secrets]` 中声明 `gmaps` 模板变量 |
+| `ip-api-com` | `http://ip-api.com/json/` | DMS IpClient 使用的接口；`jq` 解析 `.lat`/`.lon`/`.city`；固定 `geolocation_family="ipv4"` |
 
 预设文件直接包含在二进制中（`include_str!` 编译），不依赖运行时文件路径；发布 tarball 同时复制到 `/etc/ipclue/presets/` 供查看和复制/覆盖。未知 preset 会使配置校验返回 `CONFIG_INVALID`。
 
@@ -244,12 +219,13 @@ ipclue/
     └── org.freedesktop.GeoClue2.service
 ```
 
-## 路线图
+## 实现阶段（均已实现）
 
-1. **MVP**：最小 GeoClue2 对象、DMS 客户端可用、单 HTTP provider、原生 `ichnaea`/`gmaps` 解析、`jq` 解析（`jq` 引擎）、缓存与超时。
+1. **MVP**：最小 GeoClue2 对象、DMS 客户端可用、单 HTTP provider、原生 `ichnaea`/`gmaps` 解析、`jq` 解析、缓存与超时。
 2. **可用性**：多 provider 回退、IPv4/IPv6 选择、配置校验、systemd 打包、D-Bus 集成测试。
 3. **兼容性**：`AvailableAccuracyLevel`/`InUse`/完整属性、客户端生命周期、阈值语义。
-4. **完整接入（已实现）**：`CreateClient`/按 peer Client 生命周期、Agent 授权、`xdg-desktop-portal`/Flatpak 兼容。
+4. **完整接入**：`CreateClient`/按 peer Client 生命周期、Agent 授权、`xdg-desktop-portal`/Flatpak 兼容。
+5. **预设与策略**：内置 provider 预设随包分发、egress 探测策略与默认值定案。
 
 详见 [设计文档](docs/design.md)。
 

@@ -1,5 +1,4 @@
-# reallyfreegeoip（GeoClue2 reallyfreegeoip 方法对应的 JSON API）。
-# 实测（test-host）：当前 IPv4/IPv6 均连接超时，可能不可用。
+# reallyfreegeoip：GeoClue2 reallyfreegeoip 方法对应的 JSON API；使用 IPv4 连接。
 name = "reallyfreegeoip"
 url = "https://reallyfreegeoip.org/json/"
 method = "GET"

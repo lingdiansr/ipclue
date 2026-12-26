@@ -1,6 +1,6 @@
 # ipclue 设计文档
 
-本文定义 `ipclue` v0.3.1 的实现契约。README 给出概览；这里记录接口、配置、算法、错误处理和验收标准，避免实现阶段临时决定行为。
+本文定义 `ipclue` 当前实现的契约。README 给出概览；这里记录接口、配置、算法、错误处理和验收标准，避免实现阶段临时决定行为。
 
 ## 1. 范围与兼容性定义
 
@@ -167,14 +167,14 @@ filter = '''...'''                    # 内联表达式，或使用 filter_file 
 
 **内置 provider 预设（`preset`）**：`[[providers]]` 可写 `preset = "<name>"`，配置解析阶段把 `etc/ipclue/presets/<name>.toml` 的字段作为默认值展开，然后应用该条目中显式写出的字段（显式字段覆盖预设）；未知 preset 返回 `CONFIG_INVALID`。预设文件由 `include_str!` 编入二进制，同时随发布包复制到 `/etc/ipclue/presets/`。随包预设：
 
-| preset | 类型 / family | API | 备注 |
+| preset | 类型 / family | API | 说明 |
 |---|---|---|---|
-| `ipinfo` | `jq`，`egress_ip_family=ipv6`，`geolocation_family=ipv4` | `https://ipinfo.io/{ip}/json` | 显式 IPv6 + IPv4 HTTP；test-host 返回示例城市 `23.4567,89.0123` |
-| `beacondb` | `ichnaea`，`geolocation_family=ipv4` | `https://api.beacondb.net/v1/geolocate` | IPv4 正确；IPv6 误判示例城市 |
-| `positon` | `ichnaea`，`geolocation_family=ipv4` | `https://api.positon.xyz/v1/geolocate?key=…` | 使用发行版公开 key；test-host 数据误判示例城市 |
-| `reallyfreegeoip` | `jq`，`geolocation_family=ipv4` | `https://reallyfreegeoip.org/json/` | 解析 `.latitude/.longitude/.city`；test-host 超时 |
-| `gmaps` | `gmaps`，`geolocation_family=ipv4` | `https://www.googleapis.com/geolocation/v1/geolocate?key={gmaps}` | 需要 `[secrets].gmaps` 有效 key |
-| `ip-api-com` | `jq`，`geolocation_family=ipv4` | `http://ip-api.com/json/` | DMS IpClient 路径；IPv4 正确，显式 IPv6 误判示例城市 |
+| `ipinfo` | `jq`，`egress_ip_family=ipv6`，`geolocation_family=ipv4` | `https://ipinfo.io/{ip}/json` | 显式 `{ip}` 查询，IPv6 获取出口 + IPv4 HTTP（ipinfo.io 无 AAAA），解析 `.loc`/`.city` |
+| `beacondb` | `ichnaea`，`geolocation_family=ipv4` | `https://api.beacondb.net/v1/geolocate` | GeoClue2 Ichnaea 兼容接口，固定 IPv4 连接 |
+| `positon` | `ichnaea`，`geolocation_family=ipv4` | `https://api.positon.xyz/v1/geolocate?key=…` | GeoClue2 Ichnaea URL，使用发行版公开 key，固定 IPv4 连接 |
+| `reallyfreegeoip` | `jq`，`geolocation_family=ipv4` | `https://reallyfreegeoip.org/json/` | 解析 `.latitude/.longitude/.city`，固定 IPv4 连接 |
+| `gmaps` | `gmaps`，`geolocation_family=ipv4` | `https://www.googleapis.com/geolocation/v1/geolocate?key={gmaps}` | gmaps 原生解析，需 `[secrets].gmaps` 提供 `{gmaps}` |
+| `ip-api-com` | `jq`，`geolocation_family=ipv4` | `http://ip-api.com/json/` | DMS IpClient 接口，解析 `.lat`/`.lon`/`.city`，固定 IPv4 connection |
 
 `gmaps` 预设引用 `{gmaps}`，没有 `[secrets].gmaps` 时与其他模板变量缺失一样在启动校验失败。预设的显式覆盖测试必须覆盖 `name`、两个 family 字段、`priority`、`source` 等；`preset` 字段在展开后不进入 `RawProvider`。
 
@@ -258,7 +258,7 @@ gmaps = "…"
 
 - `egress_ip_family`（**获取出口 IP 地址**）：控制本机公网接口筛选与 egress endpoint 探测的协议族；`ipv4`/`ipv6` 时只能使用该族地址/endpoint，`auto` 先 IPv4 后 IPv6。指定协议族但不可用时继续下一族或按 provider 失败处理；egress endpoint 的 HTTP 探测也只能用该族。实现使用自定义 resolver（过滤对应地址族）或选定地址直连，不依赖 `gai.conf` 或系统全局设置。
 - `geolocation_family`（**获取 IP 地理位置**）：控制访问定位 API 的 HTTP 连接、DNS resolver 与 URL 字面量协议族检查；`connection` 来源的源地址协议族也由它决定。指定 `ipv4`/`ipv6` 时，目标域名没有该族地址即记为 provider 失败并回退下一个 provider，不得回退到另一协议族。
-- provider 可分别覆盖 `egress_ip_family` 与 `geolocation_family`；例如 test-host 上 `source = "egress"`、`egress_ip_family = "ipv6"`、`geolocation_family = "ipv4"`：先用本机 IPv6 得到 `2001:4860:...` 填入 `{ip}`，再用 IPv4 访问无 AAAA 的 `ipinfo.io` 获取坐标。
+- provider 可分别覆盖 `egress_ip_family` 与 `geolocation_family`；例如 `source = "egress"`、`egress_ip_family = "ipv6"`、`geolocation_family = "ipv4"`：先用本机 IPv6 地址填入 `{ip}`，再用 IPv4 访问无 AAAA 的 `ipinfo.io`。
 
 ## 6. jq 执行安全性
 
@@ -362,11 +362,9 @@ WantedBy=multi-user.target
 
 ### 9.4 端到端验收
 
-在 `test-host` 上：
-
 1. 停用原 `geoclue.service`，启动 `ipclue.service`。
 2. 配置 provider：
-   - `ipinfo`，`source = "egress"`（或 `"connection"`），`egress_ip_family = "ipv6"`、`geolocation_family = "ipv4"`（因为 `ipinfo.io` 没有 AAAA）；
-   - 解析 `.loc` 得到示例城市坐标 `23.4567,89.0123`。
-3. 用原版 DMS 验证 `location.getState` 返回正确经纬度，日志无 QML/服务错误。
+   - `ipinfo`，`source = "egress"`（或 `"connection"`），`egress_ip_family = "ipv6"`、`geolocation_family = "ipv4"`（ipinfo.io 没有 AAAA）；
+   - 解析 `.loc` 得到与响应一致的有效经纬度。
+3. 用 DMS 验证 `location.getState` 返回有效经纬度，日志无 QML/服务错误。
 4. 用 IPv4/IPv6 切换、清空/无效响应和不可达 provider 验证回退与缓存行为。
