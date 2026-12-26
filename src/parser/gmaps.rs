@@ -1,6 +1,7 @@
 use serde::Deserialize;
 
-use crate::error::{Error, Result, truncate_utf8};
+use super::provider_error_detail;
+use crate::error::{Error, Result};
 use crate::types::ParsedLocation;
 
 #[derive(Debug, Deserialize)]
@@ -9,7 +10,7 @@ struct Envelope {
     accuracy: Option<f64>,
     timestamp: Option<u64>,
     description: Option<String>,
-    error: Option<GoogleError>,
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -18,42 +19,16 @@ struct LatLng {
     lng: f64,
 }
 
-#[derive(Debug, Deserialize)]
-struct GoogleError {
-    code: Option<serde_json::Value>,
-    message: Option<String>,
-    status: Option<String>,
-}
-
-impl GoogleError {
-    fn compact(&self) -> String {
-        let mut parts = Vec::new();
-        if let Some(status) = &self.status {
-            parts.push(format!("status={status}"));
-        }
-        if let Some(code) = &self.code {
-            parts.push(format!("code={code}"));
-        }
-        if let Some(message) = &self.message {
-            let message = if message.len() > 160 {
-                format!("{}…", truncate_utf8(message, 160))
-            } else {
-                message.clone()
-            };
-            parts.push(format!("message={message}"));
-        }
-        parts.join(" ")
-    }
-}
-
 pub fn parse(body: &[u8], default_accuracy: f64) -> Result<ParsedLocation> {
-    let envelope: Envelope =
-        serde_json::from_slice(body).map_err(|e| Error::Parse(format!("gmaps response: {e}")))?;
+    let envelope: Envelope = serde_json::from_slice(body).map_err(|e| {
+        Error::Parse(format!(
+            "gmaps response JSON error at line {} column {}",
+            e.line(),
+            e.column()
+        ))
+    })?;
     if let Some(error) = envelope.error {
-        return Err(Error::ProviderApi(format!(
-            "gmaps error: {}",
-            error.compact()
-        )));
+        return Err(Error::ProviderApi(provider_error_detail("gmaps", &error)));
     }
     let location = envelope
         .location
@@ -71,7 +46,7 @@ pub fn parse(body: &[u8], default_accuracy: f64) -> Result<ParsedLocation> {
 pub fn parse_error(body: &[u8]) -> Option<String> {
     let envelope: Envelope = serde_json::from_slice(body).ok()?;
     if let Some(error) = envelope.error {
-        Some(format!("gmaps error: {}", error.compact()))
+        Some(provider_error_detail("gmaps", &error))
     } else if envelope.location.is_none() {
         Some("gmaps response missing location".to_string())
     } else {

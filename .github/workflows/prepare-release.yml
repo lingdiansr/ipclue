@@ -29,7 +29,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${INPUT_VERSION#v}"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::version must look like MAJOR.MINOR.PATCH (e.g. 0.3.3)"
             exit 1
           fi

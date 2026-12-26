@@ -1,6 +1,7 @@
 use serde::Deserialize;
 
-use crate::error::{Error, Result, truncate_utf8};
+use super::provider_error_detail;
+use crate::error::{Error, Result};
 use crate::types::ParsedLocation;
 
 #[derive(Debug, Deserialize)]
@@ -19,13 +20,15 @@ struct LatLng {
 }
 
 pub fn parse(body: &[u8], default_accuracy: f64) -> Result<ParsedLocation> {
-    let envelope: Envelope =
-        serde_json::from_slice(body).map_err(|e| Error::Parse(format!("ichnaea response: {e}")))?;
+    let envelope: Envelope = serde_json::from_slice(body).map_err(|e| {
+        Error::Parse(format!(
+            "ichnaea response JSON error at line {} column {}",
+            e.line(),
+            e.column()
+        ))
+    })?;
     if let Some(error) = envelope.error {
-        return Err(Error::ProviderApi(format!(
-            "ichnaea error: {}",
-            compact_value(&error)
-        )));
+        return Err(Error::ProviderApi(provider_error_detail("ichnaea", &error)));
     }
     let location = envelope
         .location
@@ -43,20 +46,11 @@ pub fn parse(body: &[u8], default_accuracy: f64) -> Result<ParsedLocation> {
 pub fn parse_error(body: &[u8]) -> Option<String> {
     let envelope: Envelope = serde_json::from_slice(body).ok()?;
     if let Some(error) = envelope.error {
-        Some(format!("ichnaea error: {}", compact_value(&error)))
+        Some(provider_error_detail("ichnaea", &error))
     } else if envelope.location.is_none() {
         Some("ichnaea response missing location".to_string())
     } else {
         None
-    }
-}
-
-fn compact_value(value: &serde_json::Value) -> String {
-    let text = value.to_string();
-    if text.len() > 200 {
-        format!("{}…", truncate_utf8(&text, 200))
-    } else {
-        text
     }
 }
 

@@ -19,11 +19,11 @@
 
 ```bash
 # 1. 创建静态系统用户/组（不是 DynamicUser）
-useradd --system --no-create-home --shell /usr/sbin/nologin ipclue
+useradd --system --user-group --no-create-home --shell /usr/sbin/nologin ipclue
 
-# 2. 安装二进制与配置
+# 2. 安装二进制与配置（主配置含密钥，仅 root 和 ipclue 组可读）
 install -Dm755 target/release/ipclue /usr/bin/ipclue
-install -Dm644 etc/ipclue/config.toml /etc/ipclue/config.toml
+install -D -o root -g ipclue -m 0640 etc/ipclue/config.toml /etc/ipclue/config.toml
 install -d /etc/ipclue/presets
 install -m644 etc/ipclue/presets/*.toml /etc/ipclue/presets/
 
@@ -39,6 +39,17 @@ install -Dm644 dbus/org.freedesktop.GeoClue2.service /usr/share/dbus-1/system-se
 systemctl daemon-reload
 systemctl enable --now ipclue.service
 ```
+
+已有部署升级时不要重新执行上面的主配置 `install` 命令，它会覆盖现有配置；也不要把主配置的权限直接留在 0644。先补组并收紧现有文件权限：
+
+```bash
+getent group ipclue >/dev/null || groupadd --system ipclue
+chmod 0600 /etc/ipclue/config.toml
+chown root:ipclue /etc/ipclue/config.toml
+chmod 0640 /etc/ipclue/config.toml
+```
+
+如果旧配置曾以 0644 安装且写入了真实密钥，请轮换所有可能已经暴露的 provider 密钥与令牌。
 
 `etc/ipclue/config.toml` 中 `[secrets]` 与 provider 预设含占位值；部署前按实际 provider 修改配置，并按 [配置参考](configuration.md) 设置 `allowed_uids`、`allowed_desktop_ids` 与 `[agent].allowed_ids`。
 

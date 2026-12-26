@@ -199,6 +199,10 @@ fn expand_provider_presets(value: &mut toml::Value) -> Result<()> {
         let toml::Value::Table(mut merged) = bundled_preset(preset_name)? else {
             unreachable!("bundled_preset checks table");
         };
+        if table.contains_key("cache_ttl") || table.contains_key("cache_ttl_secs") {
+            merged.remove("cache_ttl");
+            merged.remove("cache_ttl_secs");
+        }
         for (key, value) in std::mem::take(table) {
             merged.insert(key, value);
         }
@@ -1053,6 +1057,59 @@ gmaps = """#,
         let err = Config::from_toml_str(&unknown).unwrap_err();
         assert_eq!(err.kind(), "CONFIG_INVALID");
         assert!(err.to_string().contains("unknown provider preset"), "{err}");
+    }
+
+    #[test]
+    fn preset_cache_ttl_alias_overrides() {
+        let base = r#"
+            [service]
+            allow_all_desktop_ids = true
+
+            [secrets]
+            gmaps = "test-key"
+            positon = "test-key"
+        "#;
+        let preset = format!("{base}\n[[providers]]\npreset = \"ipinfo\"\n");
+        let inherited = Config::from_toml_str(&preset).unwrap();
+        assert_eq!(inherited.providers[0].cache_ttl_secs, 600);
+        assert_eq!(inherited.providers[0].negative_cache_ttl_secs, 60);
+
+        for key in ["cache_ttl", "cache_ttl_secs"] {
+            for value in [17u64, 0] {
+                let toml = format!("{preset}{key} = {value}\n");
+                let cfg =
+                    Config::from_toml_str(&toml).unwrap_or_else(|e| panic!("{key}={value}: {e}"));
+                assert_eq!(cfg.providers[0].cache_ttl_secs, value, "{key}={value}");
+                assert_eq!(
+                    cfg.providers[0].negative_cache_ttl_secs, 60,
+                    "{key}={value}"
+                );
+            }
+        }
+
+        let duplicate = format!("{preset}cache_ttl = 17\ncache_ttl_secs = 17\n");
+        let err = Config::from_toml_str(&duplicate).unwrap_err();
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+        assert!(
+            err.to_string().contains("duplicate field"),
+            "unexpected duplicate alias error: {err}"
+        );
+
+        let plain = format!(
+            "{base}\n[[providers]]\nname = \"plain\"\nurl = \"https://example.test/\"\nparser = \"jq\"\nfilter = \".\"\ncache_ttl = 23\n"
+        );
+        let cfg = Config::from_toml_str(&plain).unwrap();
+        assert_eq!(cfg.providers[0].cache_ttl_secs, 23);
+
+        let plain_duplicate = format!(
+            "{base}\n[[providers]]\nname = \"plain\"\nurl = \"https://example.test/\"\nparser = \"jq\"\nfilter = \".\"\ncache_ttl = 23\ncache_ttl_secs = 23\n"
+        );
+        let err = Config::from_toml_str(&plain_duplicate).unwrap_err();
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+        assert!(
+            err.to_string().contains("duplicate field"),
+            "unexpected duplicate alias error: {err}"
+        );
     }
 
     #[test]

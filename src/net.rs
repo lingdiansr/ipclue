@@ -35,15 +35,41 @@ impl Resolve for FamilyResolver {
     }
 }
 
+fn check_host_family(parsed: &reqwest::Url, family: Family) -> Result<()> {
+    if family == Family::Auto {
+        return Ok(());
+    }
+    if let Some(host) = parsed.host_str() {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(addr) = host.parse::<IpAddr>()
+            && !family.matches(&addr)
+        {
+            return Err(Error::Http(format!("URL host is not {}", family.as_str())));
+        }
+    }
+    Ok(())
+}
+
 fn build_client_with_family(
     family: Family,
     timeout: Duration,
     max_redirects: usize,
 ) -> Result<reqwest::Client> {
+    let limit = Policy::limited(max_redirects);
+    let redirect = Policy::custom(move |attempt| {
+        let scheme = attempt.url().scheme();
+        if scheme != "http" && scheme != "https" {
+            return attempt.error("unsupported redirect scheme");
+        }
+        if check_host_family(attempt.url(), family).is_err() {
+            return attempt.error("redirect address family mismatch");
+        }
+        limit.redirect(attempt)
+    });
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .timeout(timeout)
-        .redirect(Policy::limited(max_redirects));
+        .redirect(redirect);
     if family != Family::Auto {
         builder = builder.dns_resolver(Arc::new(FamilyResolver { family }));
     }
@@ -68,15 +94,7 @@ pub fn check_url_family(url: &str, family: Family) -> Result<()> {
     }
     let parsed =
         reqwest::Url::parse(url).map_err(|e| Error::Http(format!("invalid provider URL: {e}")))?;
-    if let Some(host) = parsed.host_str() {
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(addr) = host.parse::<IpAddr>()
-            && !family.matches(&addr)
-        {
-            return Err(Error::Http(format!("URL host is not {}", family.as_str())));
-        }
-    }
-    Ok(())
+    check_host_family(&parsed, family)
 }
 
 #[cfg(test)]

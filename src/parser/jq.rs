@@ -36,17 +36,65 @@ pub async fn check_jq_version() -> Result<()> {
 }
 
 async fn check_jq_version_command(mut cmd: Command) -> Result<()> {
-    let output = timeout(Duration::from_secs(2), cmd.output())
-        .await
-        .map_err(|_| Error::Config("jq --version timed out".to_string()))?
+    cmd.process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
         .map_err(|e| Error::Config(format!("cannot run jq: {e}")))?;
-    if !output.status.success() {
+    let pid = child.id();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let fut = async {
+        let stdout_task = async {
+            match stdout {
+                Some(r) => read_limited(r, MAX_JQ_STDERR_BYTES).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        let stderr_task = async {
+            match stderr {
+                Some(r) => read_limited(r, MAX_JQ_STDERR_BYTES).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        tokio::join!(child.wait(), stdout_task, stderr_task)
+    };
+    let (status_res, stdout_res, stderr_res) = match timeout(Duration::from_secs(2), fut).await {
+        Ok(results) => results,
+        Err(_) => {
+            terminate_and_reap(pid, &mut child).await?;
+            return Err(Error::Config("jq --version timed out".to_string()));
+        }
+    };
+    let status = match status_res {
+        Ok(status) => status,
+        Err(e) => {
+            terminate_and_reap(pid, &mut child).await?;
+            return Err(Error::Config(format!("waiting for jq: {e}")));
+        }
+    };
+    let (stdout_bytes, stdout_exceeded) = match stdout_res {
+        Ok(result) => result,
+        Err(e) => return Err(Error::Config(format!("reading jq stdout: {e}"))),
+    };
+    let (stderr_bytes, _stderr_exceeded) = match stderr_res {
+        Ok(result) => result,
+        Err(e) => return Err(Error::Config(format!("reading jq stderr: {e}"))),
+    };
+    if stdout_exceeded {
+        return Err(Error::Config("jq --version output too large".to_string()));
+    }
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
         return Err(Error::Config(format!(
             "jq --version failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            truncate_stderr(&stderr_text)
         )));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&stdout_bytes);
     let version = text.trim().strip_prefix("jq-").unwrap_or(text.trim());
     let parts: Vec<u32> = version
         .split('.')
@@ -64,6 +112,16 @@ async fn check_jq_version_command(mut cmd: Command) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+async fn terminate_and_reap(pid: Option<u32>, child: &mut tokio::process::Child) -> Result<()> {
+    kill_process_group(pid);
+    let _ = child.start_kill();
+    match timeout(Duration::from_secs(1), child.wait()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(Error::Config(format!("waiting for jq: {e}"))),
+        Err(_) => Err(Error::Config("jq --version reap timed out".to_string())),
+    }
 }
 
 pub async fn validate_filter(filter: &FilterSource) -> Result<()> {
@@ -193,11 +251,11 @@ async fn parse_with_jq(
         }
     };
     let (stdout_bytes, stdout_exceeded) = stdout;
-    let (stderr_bytes, _stderr_exceeded) = stderr;
+    let (_stderr_bytes, _stderr_exceeded) = stderr;
     if status.code() == Some(3) {
         return Err(Error::Config(format!(
-            "invalid jq filter: {}",
-            truncate_stderr(&String::from_utf8_lossy(&stderr_bytes))
+            "jq exited with status {:?}: invalid jq filter",
+            status.code()
         )));
     }
     if stdout_exceeded {
@@ -206,9 +264,8 @@ async fn parse_with_jq(
         )));
     }
     if !status.success() {
-        let message = truncate_stderr(&String::from_utf8_lossy(&stderr_bytes));
         return Err(Error::Parse(format!(
-            "jq exited with status {:?}: {message}",
+            "jq exited with status {:?}: filter execution failed",
             status.code()
         )));
     }
@@ -662,5 +719,57 @@ mod tests {
         let mut current = Command::new("/bin/sh");
         current.arg("-c").arg("echo jq-1.8.2");
         check_jq_version_command(current).await.unwrap();
+
+        let mut huge = Command::new("/bin/sh");
+        huge.arg("-c").arg("printf '%070000d' 0");
+        let err = check_jq_version_command(huge).await.unwrap_err();
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+        assert!(
+            err.to_string().contains("jq --version output too large"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_hanging_jq_version_and_reaps_process() {
+        struct FileGuard(std::path::PathBuf);
+        impl Drop for FileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid_file = std::env::temp_dir().join(format!(
+            "ipclue-jq-version-{}-{nanos}.pid",
+            std::process::id()
+        ));
+        let _guard = FileGuard(pid_file.clone());
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("echo $$ > \"$1\"; exec sleep 30")
+            .arg("sh")
+            .arg(&pid_file);
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(4), check_jq_version_command(cmd))
+            .await
+            .expect("version check ignored its internal timeout")
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "version check took {elapsed:?}"
+        );
+        assert_eq!(err.kind(), "CONFIG_INVALID");
+        assert!(err.to_string().contains("jq --version timed out"), "{err}");
+        let pid_text = std::fs::read_to_string(&pid_file).unwrap();
+        let pid: u32 = pid_text.trim().parse().unwrap();
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "process {pid} still exists after jq version timeout"
+        );
     }
 }

@@ -21,7 +21,7 @@
 
 ## 3. filter 文件与配置
 
-- 配置文件与 jq filter 文件由 root 持有；服务使用静态低权限账户 `ipclue`（systemd `User=ipclue`/`Group=ipclue`）运行。
+- 配置文件与 jq filter 文件由 root 持有；主配置包含 `[secrets]`，安装为 `root:ipclue`、`0640`，服务以静态低权限账户 `ipclue`（systemd `User=ipclue`/`Group=ipclue`）读取。
 - `filter_file` 必须是配置中声明的绝对路径、root 拥有的普通文件，不可被 group/other 写且 world-readable（0644 风格），启动时检查所有者与权限；不允许运行时按请求变量选择 filter 文件。
 - `filter` 与 `filter_file` 互斥；filter 仅用于 `parser = "jq"`。
 - 模板变量仅允许 `{ip}`、`{egress_ip_family}`、`{geolocation_family}` 和 `[secrets]` 中声明的名称；未知变量启动时报错（旧 `{family}` 也不再接受）。
@@ -32,13 +32,15 @@
 - `{name}` 可用于 `url`、headers 和 `body` 的模板插值；URL 插值必须做 URL 组件编码，JSON body 插值必须做 JSON 字符串转义，headers 按原值使用（控制字符限制见前）。
 - secret 不进入 `jq` 子进程环境。
 - 日志、错误和 `jq` 子进程环境中不得出现 secret 值；provider 连接错误的 URL query/userinfo 与 egress 端点 query/fragment/userinfo 会脱敏；日志不得包含完整响应体。
-- gmaps 错误响应中的 `message` 只写日志，不拼进 D-Bus 错误正文/secret 日志。
+- 原生 gmaps/Ichnaea 响应中的错误对象只输出固定错误前缀、白名单 `status` 和数值 HTTP 状态码；`message`、未知字段和任意嵌套值不写入错误、日志或负缓存。provider 错误在写入负缓存和记录日志前统一按配置的 secret 值脱敏；`jq` 运行时失败不回显 stderr。
 
 ## 5. D-Bus 与授权
 
 授权矩阵见 [D-Bus API](dbus-api.md#21-授权规则)。要点：
 
-- `[service].allowed_uids` 非空时，`Start`/`Stop`/`DeleteClient`/`AddAgent` 校验调用者 UID；`Start`/`Stop`/`DeleteClient` 还要求调用者就是创建该 Client 的同一 D-Bus peer。
+- 若 `[service].allowed_uids` 非空，`Start`/`Stop`/`DeleteClient`/`AddAgent` 校验调用者 UID；`Start`/`Stop`/`DeleteClient` 还要求调用者就是创建该 Client 的同一 D-Bus peer。
+- `Client` 属性仅允许创建该 Client 且 UID 允许的同一 D-Bus peer 读写；`Location` 属性仅允许其所属 Client 的创建 peer 读取。非 owner 的 `Get`/`Set` 返回 `AccessDenied`，`GetAll` 返回空字典。
+- 属性变化 `PropertiesChanged` 与 `LocationUpdated` 均只向 owner 单播，不向系统总线广播；`EmitsChangedSignal=false` 是禁止 zbus 自动广播的隐私例外，详见 [D-Bus API](dbus-api.md#2-client)。
 - `DesktopId` 检查本身不是调用者身份边界；受信任列表用于 DMS/portal 等已知客户端，其他客户端需 Agent 同意。
 - Flatpak 应用不能通过 `AddAgent` 注册 Agent；Flatpak 应用直连系统总线时由 cgroup 解析应用 ID。
 - D-Bus 系统策略文件允许 root 和 `ipclue` 占用服务名，并允许向 `/org/freedesktop/GeoClue2/Agent` 发送 `org.freedesktop.GeoClue2.Agent` 与 `Properties` 调用。

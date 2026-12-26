@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +20,32 @@ mod identity;
 
 const MANAGER_PATH: &str = "/org/freedesktop/GeoClue2/Manager";
 const BUS_NAME: &str = "org.freedesktop.GeoClue2";
+const CLIENT_INTERFACE: &str = "org.freedesktop.GeoClue2.Client";
+
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum AccuracyLevel {
+    None = 0,
+    Country = 1,
+    City = 4,
+    Neighborhood = 5,
+    Street = 6,
+    Exact = 8,
+}
+
+impl AccuracyLevel {
+    fn from_wire(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::None),
+            1 => Some(Self::Country),
+            4 => Some(Self::City),
+            5 => Some(Self::Neighborhood),
+            6 => Some(Self::Street),
+            8 => Some(Self::Exact),
+            _ => None,
+        }
+    }
+}
 
 struct ServiceInner {
     engine: Arc<ProviderEngine>,
@@ -27,6 +53,7 @@ struct ServiceInner {
     next_location: AtomicU64,
     clients: Mutex<Vec<Arc<ClientInner>>>,
     agents: Mutex<HashMap<u32, AgentRegistration>>,
+    client_registry: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -45,21 +72,22 @@ struct ClientInner {
     publish_lock: tokio::sync::Mutex<()>,
     engine: Arc<ProviderEngine>,
     service: Arc<ServiceInner>,
-    stop: tokio::sync::Notify,
 }
 
 struct ClientState {
     desktop_id: String,
-    requested_accuracy_level: u32,
+    requested_accuracy_level: AccuracyLevel,
+    authorized_accuracy: Option<AccuracyLevel>,
     time_threshold: u32,
     distance_threshold: u32,
     active: bool,
     authorizing: bool,
     deleted: bool,
     generation: u64,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     location_path: OwnedObjectPath,
     last_location: Option<ParsedLocation>,
-    location_paths: Vec<(u64, OwnedObjectPath)>,
+    location_paths: VecDeque<OwnedObjectPath>,
 }
 
 fn empty_path() -> OwnedObjectPath {
@@ -124,6 +152,24 @@ fn ensure_client_owner(client: &ClientInner, caller: &CallerIdentity) -> fdo::Re
     Ok(())
 }
 
+fn check_property_owner(
+    header: Option<&zbus::message::Header<'_>>,
+    owner: &str,
+) -> fdo::Result<()> {
+    let Some(sender) = header.and_then(|header| header.sender()) else {
+        return Err(fdo::Error::AccessDenied(
+            "client is owned by another D-Bus peer".into(),
+        ));
+    };
+    if sender.as_str() == owner {
+        Ok(())
+    } else {
+        Err(fdo::Error::AccessDenied(
+            "client is owned by another D-Bus peer".into(),
+        ))
+    }
+}
+
 fn effective_desktop_id(client: &ClientInner) -> String {
     client
         .xdg_id
@@ -156,21 +202,22 @@ impl ClientInner {
             xdg_id,
             state: Mutex::new(ClientState {
                 desktop_id: String::new(),
-                requested_accuracy_level: 2,
+                requested_accuracy_level: AccuracyLevel::City,
+                authorized_accuracy: None,
                 time_threshold: 0,
                 distance_threshold: 0,
                 active: false,
                 authorizing: false,
                 deleted: false,
                 generation: 0,
+                stop: None,
                 location_path: empty_path(),
                 last_location: None,
-                location_paths: Vec::new(),
+                location_paths: VecDeque::new(),
             }),
             publish_lock: tokio::sync::Mutex::new(()),
             engine,
             service,
-            stop: tokio::sync::Notify::new(),
         }
     }
 
@@ -179,13 +226,21 @@ impl ClientInner {
         state.active && state.generation == generation
     }
 
+    fn owner_emitter<'a>(&'a self, conn: &Connection) -> zbus::Result<SignalEmitter<'a>> {
+        let emitter = SignalEmitter::new(conn, self.path.as_str())?;
+        let destination = zbus::names::BusName::try_from(self.owner.as_str()).map_err(|err| {
+            zbus::Error::Failure(format!("invalid client owner D-Bus name: {err}"))
+        })?;
+        Ok(emitter.set_destination(destination))
+    }
+
     fn time_threshold(&self) -> u32 {
         self.state.lock().unwrap().time_threshold
     }
 
     async fn shutdown(self: &Arc<Self>, conn: &Connection, deleted: bool) -> zbus::Result<bool> {
         let _publish_guard = self.publish_lock.lock().await;
-        let paths = {
+        let (paths, cleared_location) = {
             let mut state = self.state.lock().unwrap();
             if state.deleted {
                 return Ok(false);
@@ -193,27 +248,77 @@ impl ClientInner {
             state.deleted |= deleted;
             state.active = false;
             state.authorizing = false;
+            state.authorized_accuracy = None;
             state.generation += 1;
+            state.stop = None;
             state.location_path = empty_path();
+            let cleared_location = state.location_path.clone();
             state.last_location = None;
-            std::mem::take(&mut state.location_paths)
+            (std::mem::take(&mut state.location_paths), cleared_location)
         };
-        self.stop.notify_waiters();
-        self.stop.notify_one();
-        for (_, path) in paths {
-            let _ = conn
-                .object_server()
-                .remove::<LocationIface, _>(path.as_str())
-                .await;
+        let server = conn.object_server();
+        for path in paths {
+            if let Err(err) =
+                remove_location_with_retry(|| server.remove::<LocationIface, _>(path.as_str()))
+                    .await
+            {
+                eprintln!(
+                    "ipclue: client {} could not remove location {}: {err}",
+                    self.id,
+                    path.as_str()
+                );
+            }
         }
-        let emitter = SignalEmitter::new(conn, self.path.as_str())?;
-        let client_iface = ClientIface {
-            inner: self.clone(),
-        };
-        client_iface.active_changed(&emitter).await?;
-        client_iface.location_changed(&emitter).await?;
+        notify_client_property(self, conn, "Active", zbus::zvariant::Value::from(false)).await;
+        notify_client_property(
+            self,
+            conn,
+            "Location",
+            zbus::zvariant::Value::from(cleared_location),
+        )
+        .await;
         emit_manager_in_use_changed(&self.service, conn).await;
         Ok(true)
+    }
+}
+
+async fn emit_client_property(
+    emitter: &SignalEmitter<'_>,
+    name: &'static str,
+    value: zbus::zvariant::Value<'_>,
+) -> zbus::Result<()> {
+    let mut changed = HashMap::new();
+    changed.insert(name, value);
+    zbus::fdo::Properties::properties_changed(
+        emitter,
+        zbus::names::InterfaceName::from_static_str_unchecked(CLIENT_INTERFACE),
+        changed,
+        std::borrow::Cow::Borrowed(&[]),
+    )
+    .await
+}
+
+async fn notify_client_property(
+    client: &ClientInner,
+    conn: &Connection,
+    property: &'static str,
+    value: zbus::zvariant::Value<'_>,
+) {
+    let emitter = match client.owner_emitter(conn) {
+        Ok(emitter) => emitter,
+        Err(err) => {
+            eprintln!(
+                "ipclue: client {} could not create emitter for property {property}: {err}",
+                client.id
+            );
+            return;
+        }
+    };
+    if let Err(err) = emit_client_property(&emitter, property, value).await {
+        eprintln!(
+            "ipclue: client {} could not emit property {property}: {err}",
+            client.id
+        );
     }
 }
 
@@ -234,7 +339,9 @@ async fn create_client_object(
         service.engine.clone(),
         service.clone(),
     ));
-    object_server
+    let owned_path =
+        OwnedObjectPath::try_from(path.as_str()).map_err(|e| fdo::Error::Failed(e.to_string()))?;
+    let registered = object_server
         .at(
             path.as_str(),
             ClientIface {
@@ -243,8 +350,11 @@ async fn create_client_object(
         )
         .await
         .map_err(|e| fdo::Error::Failed(format!("register client: {e}")))?;
+    if !registered {
+        return Err(fdo::Error::Failed("client already registered".into()));
+    }
     service.clients.lock().unwrap().push(inner);
-    OwnedObjectPath::try_from(path.as_str()).map_err(|e| fdo::Error::Failed(e.to_string()))
+    Ok(owned_path)
 }
 
 #[derive(Clone)]
@@ -261,6 +371,7 @@ impl ManagerIface {
         #[zbus(connection)] conn: &Connection,
         #[zbus(object_server)] object_server: &ObjectServer,
     ) -> fdo::Result<OwnedObjectPath> {
+        let _registry_guard = self.service.client_registry.lock().await;
         let caller = resolve_caller(conn, &header).await?;
         {
             let clients = self.service.clients.lock().unwrap();
@@ -282,6 +393,7 @@ impl ManagerIface {
         #[zbus(connection)] conn: &Connection,
         #[zbus(object_server)] object_server: &ObjectServer,
     ) -> fdo::Result<OwnedObjectPath> {
+        let _registry_guard = self.service.client_registry.lock().await;
         let caller = resolve_caller(conn, &header).await?;
         create_client_object(&self.service, caller, object_server).await
     }
@@ -328,6 +440,7 @@ impl ManagerIface {
     ) -> fdo::Result<()> {
         let caller = resolve_caller(conn, &header).await?;
         ensure_uid_allowed(&self.service, caller.uid)?;
+        let _registry_guard = self.service.client_registry.lock().await;
         let client = {
             let clients = self.service.clients.lock().unwrap();
             clients
@@ -360,7 +473,7 @@ impl ManagerIface {
 
     #[zbus(property, name = "AvailableAccuracyLevel")]
     fn available_accuracy_level(&self) -> u32 {
-        2
+        AccuracyLevel::City as u32
     }
 
     #[zbus(property, name = "InUse")]
@@ -379,60 +492,164 @@ struct ClientIface {
     inner: Arc<ClientInner>,
 }
 
+impl ClientIface {
+    fn ensure_property_access(
+        &self,
+        header: Option<&zbus::message::Header<'_>>,
+    ) -> fdo::Result<()> {
+        ensure_uid_allowed(&self.inner.service, self.inner.owner_uid)?;
+        check_property_owner(header, &self.inner.owner)
+    }
+}
+
 #[interface(name = "org.freedesktop.GeoClue2.Client")]
 impl ClientIface {
-    #[zbus(property, name = "DesktopId")]
-    fn desktop_id(&self) -> String {
-        self.inner.state.lock().unwrap().desktop_id.clone()
+    #[zbus(property(emits_changed_signal = "false"), name = "DesktopId")]
+    fn desktop_id(
+        &self,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+    ) -> fdo::Result<String> {
+        self.ensure_property_access(header.as_ref())?;
+        Ok(self.inner.state.lock().unwrap().desktop_id.clone())
     }
 
     #[zbus(property, name = "DesktopId")]
-    fn set_desktop_id(&self, value: String) -> fdo::Result<()> {
-        self.inner.state.lock().unwrap().desktop_id = value;
+    async fn set_desktop_id(
+        &self,
+        value: String,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+        #[zbus(connection)] conn: &Connection,
+    ) -> fdo::Result<()> {
+        self.ensure_property_access(header.as_ref())?;
+        let written = {
+            let mut state = self.inner.state.lock().unwrap();
+            state.desktop_id = value;
+            state.desktop_id.clone()
+        };
+        notify_client_property(
+            &self.inner,
+            conn,
+            "DesktopId",
+            zbus::zvariant::Value::from(written),
+        )
+        .await;
         Ok(())
+    }
+
+    #[zbus(
+        property(emits_changed_signal = "false"),
+        name = "RequestedAccuracyLevel"
+    )]
+    fn requested_accuracy_level(
+        &self,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+    ) -> fdo::Result<u32> {
+        self.ensure_property_access(header.as_ref())?;
+        Ok(self.inner.state.lock().unwrap().requested_accuracy_level as u32)
     }
 
     #[zbus(property, name = "RequestedAccuracyLevel")]
-    fn requested_accuracy_level(&self) -> u32 {
-        self.inner.state.lock().unwrap().requested_accuracy_level
+    async fn set_requested_accuracy_level(
+        &self,
+        value: u32,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+        #[zbus(connection)] conn: &Connection,
+    ) -> fdo::Result<()> {
+        self.ensure_property_access(header.as_ref())?;
+        let level = AccuracyLevel::from_wire(value)
+            .ok_or_else(|| fdo::Error::InvalidArgs("invalid RequestedAccuracyLevel".into()))?;
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            state.requested_accuracy_level = level;
+        }
+        notify_client_property(
+            &self.inner,
+            conn,
+            "RequestedAccuracyLevel",
+            zbus::zvariant::Value::from(value),
+        )
+        .await;
+        Ok(())
     }
 
-    #[zbus(property, name = "RequestedAccuracyLevel")]
-    fn set_requested_accuracy_level(&self, value: u32) -> fdo::Result<()> {
-        self.inner.state.lock().unwrap().requested_accuracy_level = value;
-        Ok(())
+    #[zbus(property(emits_changed_signal = "false"), name = "TimeThreshold")]
+    fn time_threshold(
+        &self,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+    ) -> fdo::Result<u32> {
+        self.ensure_property_access(header.as_ref())?;
+        Ok(self.inner.state.lock().unwrap().time_threshold)
     }
 
     #[zbus(property, name = "TimeThreshold")]
-    fn time_threshold(&self) -> u32 {
-        self.inner.state.lock().unwrap().time_threshold
-    }
-
-    #[zbus(property, name = "TimeThreshold")]
-    fn set_time_threshold(&self, value: u32) -> fdo::Result<()> {
-        self.inner.state.lock().unwrap().time_threshold = value;
+    async fn set_time_threshold(
+        &self,
+        value: u32,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+        #[zbus(connection)] conn: &Connection,
+    ) -> fdo::Result<()> {
+        self.ensure_property_access(header.as_ref())?;
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            state.time_threshold = value;
+        }
+        notify_client_property(
+            &self.inner,
+            conn,
+            "TimeThreshold",
+            zbus::zvariant::Value::from(value),
+        )
+        .await;
         Ok(())
     }
 
-    #[zbus(property, name = "DistanceThreshold")]
-    fn distance_threshold(&self) -> u32 {
-        self.inner.state.lock().unwrap().distance_threshold
+    #[zbus(property(emits_changed_signal = "false"), name = "DistanceThreshold")]
+    fn distance_threshold(
+        &self,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+    ) -> fdo::Result<u32> {
+        self.ensure_property_access(header.as_ref())?;
+        Ok(self.inner.state.lock().unwrap().distance_threshold)
     }
 
     #[zbus(property, name = "DistanceThreshold")]
-    fn set_distance_threshold(&self, value: u32) -> fdo::Result<()> {
-        self.inner.state.lock().unwrap().distance_threshold = value;
+    async fn set_distance_threshold(
+        &self,
+        value: u32,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+        #[zbus(connection)] conn: &Connection,
+    ) -> fdo::Result<()> {
+        self.ensure_property_access(header.as_ref())?;
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            state.distance_threshold = value;
+        }
+        notify_client_property(
+            &self.inner,
+            conn,
+            "DistanceThreshold",
+            zbus::zvariant::Value::from(value),
+        )
+        .await;
         Ok(())
     }
 
-    #[zbus(property, name = "Active")]
-    fn active(&self) -> bool {
-        self.inner.state.lock().unwrap().active
+    #[zbus(property(emits_changed_signal = "false"), name = "Active")]
+    fn active(
+        &self,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+    ) -> fdo::Result<bool> {
+        self.ensure_property_access(header.as_ref())?;
+        Ok(self.inner.state.lock().unwrap().active)
     }
 
-    #[zbus(property, name = "Location")]
-    fn location(&self) -> OwnedObjectPath {
-        self.inner.state.lock().unwrap().location_path.clone()
+    #[zbus(property(emits_changed_signal = "false"), name = "Location")]
+    fn location(
+        &self,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+    ) -> fdo::Result<OwnedObjectPath> {
+        self.ensure_property_access(header.as_ref())?;
+        Ok(self.inner.state.lock().unwrap().location_path.clone())
     }
 
     #[zbus(name = "Start")]
@@ -452,7 +669,7 @@ impl ClientIface {
         }
         let config = self.inner.engine.config();
         let registration;
-        let requested_accuracy_level;
+        let requested_accuracy;
         let token_generation;
         let trusted;
         {
@@ -470,7 +687,10 @@ impl ClientIface {
             }
             state.authorizing = true;
             token_generation = state.generation;
-            requested_accuracy_level = state.requested_accuracy_level;
+            requested_accuracy = match state.requested_accuracy_level {
+                AccuracyLevel::None => AccuracyLevel::City,
+                level => level.min(AccuracyLevel::City),
+            };
             registration = self
                 .inner
                 .service
@@ -487,7 +707,15 @@ impl ClientIface {
                     .any(|allowed| allowed == &desktop_id);
         }
 
-        if let Some(reg) = registration {
+        if requested_accuracy < AccuracyLevel::City {
+            clear_authorizing_if_current(&self.inner, token_generation);
+            return Err(fdo::Error::AccessDenied(format!(
+                "requested accuracy level {} is below city level for UID {}",
+                requested_accuracy as u32, self.inner.owner_uid
+            )));
+        }
+
+        let negotiated_accuracy = if let Some(reg) = registration {
             let max_raw = match agent::get_max_accuracy_level(conn, &reg.unique_name).await {
                 Ok(level) => level,
                 Err(err) => {
@@ -497,23 +725,24 @@ impl ClientIface {
                     )));
                 }
             };
-            let max = max_raw.min(5);
-            if max == 0 {
-                clear_authorizing_if_current(&self.inner, token_generation);
-                return Err(fdo::Error::AccessDenied(format!(
-                    "geolocation disabled by agent for UID {}",
-                    self.inner.owner_uid
-                )));
-            }
-            let cap = max.clamp(1, 2);
-            let requested = requested_accuracy_level.clamp(1, cap);
+            let max = match AccuracyLevel::from_wire(max_raw) {
+                Some(level) if level >= AccuracyLevel::City => level,
+                _ => {
+                    clear_authorizing_if_current(&self.inner, token_generation);
+                    return Err(fdo::Error::AccessDenied(format!(
+                        "agent MaxAccuracyLevel {max_raw} does not allow city accuracy for UID {}",
+                        self.inner.owner_uid
+                    )));
+                }
+            };
+            let requested = requested_accuracy.min(max);
             if !trusted {
                 let timeout = Duration::from_secs(config.agent.authorize_timeout_secs);
                 let (authorized, allowed_raw) = match agent::authorize_app(
                     conn,
                     &reg.unique_name,
                     &desktop_id,
-                    requested,
+                    requested as u32,
                     timeout,
                 )
                 .await
@@ -537,25 +766,40 @@ impl ClientIface {
                         self.inner.owner_uid
                     )));
                 }
-                let allowed = allowed_raw.min(max).min(2);
-                if allowed == 0 {
+                let allowed = match AccuracyLevel::from_wire(allowed_raw) {
+                    Some(level) => level,
+                    None => {
+                        clear_authorizing_if_current(&self.inner, token_generation);
+                        return Err(fdo::Error::AccessDenied(format!(
+                            "agent returned unknown allowed accuracy level {allowed_raw} for UID {}",
+                            self.inner.owner_uid
+                        )));
+                    }
+                };
+                let allowed = allowed.min(max).min(requested);
+                if allowed < AccuracyLevel::City {
                     clear_authorizing_if_current(&self.inner, token_generation);
                     return Err(fdo::Error::AccessDenied(format!(
-                        "agent rejected desktop_id {desktop_id:?} for UID {} (allowed accuracy level 0)",
-                        self.inner.owner_uid
+                        "agent allowed accuracy level {} below city for UID {}",
+                        allowed as u32, self.inner.owner_uid
                     )));
                 }
+                allowed
+            } else {
+                requested
             }
         } else if !trusted {
             clear_authorizing_if_current(&self.inner, token_generation);
             return Err(fdo::Error::AccessDenied(format!(
                 "desktop_id {desktop_id:?} is not allowed to use ipclue"
             )));
-        }
+        } else {
+            requested_accuracy
+        };
 
-        let generation = {
+        let (generation, stop) = {
             let _publish_guard = self.inner.publish_lock.lock().await;
-            let generation = {
+            let (generation, stop) = {
                 let mut state = self.inner.state.lock().unwrap();
                 if state.deleted || !state.authorizing || state.generation != token_generation {
                     if state.authorizing && state.generation == token_generation {
@@ -567,25 +811,28 @@ impl ClientIface {
                 }
                 state.authorizing = false;
                 state.active = true;
+                state.authorized_accuracy = Some(negotiated_accuracy);
                 state.generation += 1;
-                state.generation
+                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+                state.stop = Some(stop_tx);
+                (state.generation, stop_rx)
             };
-            // Cancel any previous task for this client and wake Stop waiters.
-            self.inner.stop.notify_waiters();
-            let emitter = SignalEmitter::new(conn, self.inner.path.as_str())
-                .map_err(|e| fdo::Error::Failed(format!("create client signal emitter: {e}")))?;
-            self.active_changed(&emitter)
-                .await
-                .map_err(|e| fdo::Error::Failed(format!("emit Active change: {e}")))?;
+            notify_client_property(
+                &self.inner,
+                conn,
+                "Active",
+                zbus::zvariant::Value::from(true),
+            )
+            .await;
             emit_manager_in_use_changed(&self.inner.service, conn).await;
-            generation
+            (generation, stop)
         };
         let inner = self.inner.clone();
         let engine = self.inner.engine.clone();
         let conn = conn.clone();
         let path = self.inner.path.clone();
         tokio::spawn(async move {
-            client_loop(inner.clone(), engine, conn.clone(), path, generation).await;
+            client_loop(inner.clone(), engine, conn.clone(), path, generation, stop).await;
         });
         Ok(())
     }
@@ -615,6 +862,7 @@ impl ClientIface {
 }
 
 struct LocationIface {
+    owner: String,
     latitude: f64,
     longitude: f64,
     accuracy: f64,
@@ -622,9 +870,10 @@ struct LocationIface {
     description: String,
 }
 
-impl From<&ParsedLocation> for LocationIface {
-    fn from(location: &ParsedLocation) -> Self {
+impl LocationIface {
+    fn new(owner: &str, location: &ParsedLocation) -> Self {
         Self {
+            owner: owner.to_string(),
             latitude: location.latitude,
             longitude: location.longitude,
             accuracy: location.accuracy,
@@ -637,43 +886,72 @@ impl From<&ParsedLocation> for LocationIface {
 #[interface(name = "org.freedesktop.GeoClue2.Location")]
 impl LocationIface {
     #[zbus(property, name = "Latitude")]
-    fn latitude(&self) -> f64 {
-        self.latitude
+    fn latitude(
+        &self,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+    ) -> fdo::Result<f64> {
+        check_property_owner(header.as_ref(), &self.owner)?;
+        Ok(self.latitude)
     }
 
     #[zbus(property, name = "Longitude")]
-    fn longitude(&self) -> f64 {
-        self.longitude
+    fn longitude(
+        &self,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+    ) -> fdo::Result<f64> {
+        check_property_owner(header.as_ref(), &self.owner)?;
+        Ok(self.longitude)
     }
 
     #[zbus(property, name = "Accuracy")]
-    fn accuracy(&self) -> f64 {
-        self.accuracy
+    fn accuracy(
+        &self,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+    ) -> fdo::Result<f64> {
+        check_property_owner(header.as_ref(), &self.owner)?;
+        Ok(self.accuracy)
     }
 
     #[zbus(property, name = "Timestamp")]
-    fn timestamp(&self) -> u64 {
-        self.timestamp
+    fn timestamp(
+        &self,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+    ) -> fdo::Result<(u64, u64)> {
+        check_property_owner(header.as_ref(), &self.owner)?;
+        Ok((self.timestamp, 0))
     }
 
     #[zbus(property, name = "Description")]
-    fn description(&self) -> String {
-        self.description.clone()
+    fn description(
+        &self,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+    ) -> fdo::Result<String> {
+        check_property_owner(header.as_ref(), &self.owner)?;
+        Ok(self.description.clone())
     }
 
     #[zbus(property, name = "Altitude")]
-    fn altitude(&self) -> f64 {
-        0.0
+    fn altitude(
+        &self,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+    ) -> fdo::Result<f64> {
+        check_property_owner(header.as_ref(), &self.owner)?;
+        Ok(f64::MIN)
     }
 
     #[zbus(property, name = "Speed")]
-    fn speed(&self) -> f64 {
-        0.0
+    fn speed(&self, #[zbus(header)] header: Option<zbus::message::Header<'_>>) -> fdo::Result<f64> {
+        check_property_owner(header.as_ref(), &self.owner)?;
+        Ok(-1.0)
     }
 
     #[zbus(property, name = "Heading")]
-    fn heading(&self) -> f64 {
-        0.0
+    fn heading(
+        &self,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+    ) -> fdo::Result<f64> {
+        check_property_owner(header.as_ref(), &self.owner)?;
+        Ok(-1.0)
     }
 }
 
@@ -692,6 +970,7 @@ async fn client_loop(
     conn: Connection,
     path: String,
     generation: u64,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
 ) {
     loop {
         if !inner.is_current(generation) {
@@ -731,7 +1010,7 @@ async fn client_loop(
         tokio::pin!(sleep);
         tokio::select! {
             _ = &mut sleep => {}
-            _ = inner.stop.notified() => {}
+            _ = &mut stop => return
         }
     }
 }
@@ -747,7 +1026,10 @@ async fn publish_location(
     let _publish_guard = inner.publish_lock.lock().await;
     let (distance_threshold, previous) = {
         let state = inner.state.lock().unwrap();
-        if !state.active || state.generation != generation {
+        if !state.active
+            || state.generation != generation
+            || state.authorized_accuracy != Some(AccuracyLevel::City)
+        {
             return Ok(());
         }
         if !fresh && state.location_path.as_str() != "/" {
@@ -764,9 +1046,16 @@ async fn publish_location(
 
     let sequence = inner.service.next_location.fetch_add(1, Ordering::SeqCst);
     let location_path_text = format!("{client_path}/Location/{sequence}");
-    conn.object_server()
-        .at(location_path_text.as_str(), LocationIface::from(&location))
-        .await?;
+    if !conn
+        .object_server()
+        .at(
+            location_path_text.as_str(),
+            LocationIface::new(&inner.owner, &location),
+        )
+        .await?
+    {
+        return Err(zbus::Error::Failure("location already registered".into()));
+    }
     let new_path = match OwnedObjectPath::try_from(location_path_text.as_str()) {
         Ok(path) => path,
         Err(e) => {
@@ -777,16 +1066,21 @@ async fn publish_location(
             return Err(zbus::Error::Failure(format!("invalid location path: {e}")));
         }
     };
-    let old_path = {
+    let (old_path, evicted) = {
         let mut state = inner.state.lock().unwrap();
         if !state.active || state.generation != generation {
-            None
+            (None, None)
         } else {
             let old = state.location_path.clone();
             state.location_path = new_path.clone();
             state.last_location = Some(location);
-            state.location_paths.push((generation, new_path.clone()));
-            Some(old)
+            state.location_paths.push_back(new_path.clone());
+            let evicted = if state.location_paths.len() > 2 {
+                state.location_paths.pop_front()
+            } else {
+                None
+            };
+            (Some(old), evicted)
         }
     };
     let Some(old_path) = old_path else {
@@ -796,16 +1090,64 @@ async fn publish_location(
             .await;
         return Ok(());
     };
-    let emitter = SignalEmitter::new(conn, client_path)?;
-    let client_iface = ClientIface {
-        inner: inner.clone(),
-    };
-    client_iface.location_changed(&emitter).await?;
-    ClientIface::location_updated(&emitter, old_path, new_path).await?;
+    if let Some(evicted_path) = evicted {
+        let server = conn.object_server();
+        if let Err(err) =
+            remove_location_with_retry(|| server.remove::<LocationIface, _>(evicted_path.as_str()))
+                .await
+        {
+            eprintln!(
+                "ipclue: client {} could not evict location {}: {err}",
+                inner.id,
+                evicted_path.as_str()
+            );
+        }
+    }
+    notify_client_property(
+        inner,
+        conn,
+        "Location",
+        zbus::zvariant::Value::from(new_path.clone()),
+    )
+    .await;
+    match inner.owner_emitter(conn) {
+        Ok(emitter) => {
+            if let Err(err) = ClientIface::location_updated(&emitter, old_path, new_path).await {
+                eprintln!(
+                    "ipclue: client {} could not emit LocationUpdated: {err}",
+                    inner.id
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!(
+                "ipclue: client {} could not create emitter for LocationUpdated: {err}",
+                inner.id
+            );
+        }
+    }
     Ok(())
 }
 
+// The interface may already have been removed before the removal notification
+// is processed; a missing interface on retry means the removal completed.
+async fn remove_location_with_retry<F, Fut>(mut remove: F) -> zbus::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = zbus::Result<bool>>,
+{
+    match remove().await {
+        Ok(_) | Err(zbus::Error::InterfaceNotFound) => return Ok(()),
+        Err(_) => {}
+    }
+    match remove().await {
+        Ok(_) | Err(zbus::Error::InterfaceNotFound) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 async fn cleanup_vanished_peer(service: &Arc<ServiceInner>, conn: &Connection, unique_name: &str) {
+    let _registry_guard = service.client_registry.lock().await;
     let owned: Vec<Arc<ClientInner>> = {
         let clients = service.clients.lock().unwrap();
         clients
@@ -886,6 +1228,7 @@ pub async fn run_service(config: Config, use_session_bus: bool) -> Result<()> {
         next_location: AtomicU64::new(0),
         clients: Mutex::new(Vec::new()),
         agents: Mutex::new(HashMap::new()),
+        client_registry: tokio::sync::Mutex::new(()),
     });
 
     let builder = if use_session_bus {
@@ -919,4 +1262,53 @@ async fn wait_for_shutdown() -> Result<()> {
         _ = terminate.recv() => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remove_location_with_retry;
+
+    async fn run_removals(results: Vec<zbus::Result<bool>>) -> (zbus::Result<()>, usize) {
+        let mut results = results.into_iter();
+        let mut attempts = 0;
+        let outcome = remove_location_with_retry(|| {
+            attempts += 1;
+            let result = results
+                .next()
+                .unwrap_or_else(|| panic!("unexpected removal attempt"));
+            std::future::ready(result)
+        })
+        .await;
+        (outcome, attempts)
+    }
+
+    #[tokio::test]
+    async fn location_removal_retry_is_bounded() {
+        let (outcome, attempts) = run_removals(vec![
+            Err(zbus::Error::Failure("notify".into())),
+            Err(zbus::Error::InterfaceNotFound),
+        ])
+        .await;
+        assert!(outcome.is_ok());
+        assert_eq!(attempts, 2);
+
+        let (outcome, attempts) =
+            run_removals(vec![Err(zbus::Error::Failure("notify".into())), Ok(true)]).await;
+        assert!(outcome.is_ok());
+        assert_eq!(attempts, 2);
+
+        for first in [Ok(false), Err(zbus::Error::InterfaceNotFound)] {
+            let (outcome, attempts) = run_removals(vec![first]).await;
+            assert!(outcome.is_ok());
+            assert_eq!(attempts, 1);
+        }
+
+        let (outcome, attempts) = run_removals(vec![
+            Err(zbus::Error::Failure("first".into())),
+            Err(zbus::Error::Failure("second".into())),
+        ])
+        .await;
+        assert_eq!(outcome.unwrap_err().to_string(), "second");
+        assert_eq!(attempts, 2);
+    }
 }

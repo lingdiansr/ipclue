@@ -26,13 +26,28 @@ def main() -> None:
         default=CHANGELOG,
         help="path to CHANGELOG.md (default: repository CHANGELOG.md)",
     )
+    parser.add_argument(
+        "--check-latest",
+        action="store_true",
+        help="require the first non-Unreleased section to be the requested version",
+    )
     args = parser.parse_args()
 
     version = args.version.strip().lstrip("v")
     text = args.changelog.read_text()
 
     headings = list(SECTION_HEADING_RE.finditer(text))
+    if args.check_latest:
+        latest = next(
+            (heading for heading in headings if heading.group(1) != "Unreleased"), None
+        )
+        if latest is not None and latest.group(1) != version:
+            raise SystemExit(
+                f"latest CHANGELOG section is {latest.group(1)}, expected {version}"
+            )
     for index, heading in enumerate(headings):
+        if args.check_latest and heading.group(1) == "Unreleased":
+            continue
         if heading.group(1) != version:
             continue
         start = heading.end()

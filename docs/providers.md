@@ -37,7 +37,7 @@ Provider 负责一次定位请求：按模板发出 HTTP 请求，把响应解�
   {"error": {"code": 400, "message": "…", "status": "INVALID_ARGUMENT"}}
   ```
 
-  该响应转为 `PROVIDER_API_ERROR`，附带 `code` 与 `status`；`message` 只写日志，不拼进 D-Bus 错误正文/secret 日志。
+  该响应转为 `PROVIDER_API_ERROR`，仅附加白名单 `status` 与数值 `code`；`message` 及任意扩展字段不会进入错误、日志或负缓存。provider 层还会在写入负缓存前对错误文本按配置 secret 脱敏。
 
 共享结构：
 

@@ -25,8 +25,9 @@ CARGO_TOML = ROOT / "Cargo.toml"
 CARGO_LOCK = ROOT / "Cargo.lock"
 CLIFF_CONFIG = ROOT / "cliff.toml"
 
-VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
-RELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+VERSION_PATTERN = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+VERSION_RE = re.compile(rf"^{VERSION_PATTERN}$")
+RELEASE_TAG_RE = re.compile(rf"^v{VERSION_PATTERN}$")
 SECTION_HEADING_RE = re.compile(
     r"^## \[([^\]]+)\](?: - (\d{4}-\d{2}-\d{2}))?[ \t]*$", re.MULTILINE
 )
