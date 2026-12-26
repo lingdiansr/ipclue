@@ -4,11 +4,16 @@
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-26
+
+### Added
+
+- 新增发版自动化：`cliff.toml` 与 `scripts/prepare_release.py` 按 Conventional Commits 生成新版本 Changelog 段落（并入 `[Unreleased]` 手工条目），`Prepare Release` 工作流开 Release PR；Release 工作流校验 tag/版本并从 `CHANGELOG.md` 提取 release body；PR Check 校验 Conventional Commits 格式。
+
 ### Changed
 
 - 文档按主题拆分：`README.md` 收缩为入口；`docs/` 新增文档索引、架构与算法、D-Bus API、配置参考、Provider 与解析器、安全模型、部署与共存、测试与验收；`docs/design.md` 改为拆分后的索引。
 - 新增 `CONTRIBUTING.md`、`SECURITY.md`、`CHANGELOG.md` 与可校验的 `docs/examples/` 配置样例；CI 校验所有示例配置，发布包包含完整文档与示例。
-- 新增发版自动化：`cliff.toml` 与 `scripts/prepare_release.py` 按 Conventional Commits 生成新版本 Changelog 段落（并入 `[Unreleased]` 手工条目），`Prepare Release` 工作流开 Release PR；Release 工作流校验 tag/版本并从 `CHANGELOG.md` 提取 release body；PR Check 校验 Conventional Commits 格式。
 
 ## [0.3.2] - 2026-12-26
 
@@ -63,7 +68,8 @@
 - provider 与 D-Bus 集成测试。
 - GPL-3.0-or-later 许可证与 GitHub Actions CI/发布工作流。
 
-[Unreleased]: https://github.com/lingdiansr/ipclue/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/lingdiansr/ipclue/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/lingdiansr/ipclue/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/lingdiansr/ipclue/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/lingdiansr/ipclue/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/lingdiansr/ipclue/compare/v0.2.0...v0.3.0
