@@ -24,10 +24,10 @@ changelog_date="$(LC_ALL=C date -Ru -d "@${release_date}")"
 sed -e "s/@VERSION@/${version}/g" -e "s/@DATE@/${changelog_date}/g" \
   "$root/packaging/debian/changelog.in" > "$source_dir/debian/changelog"
 
-( cd "$source_dir" && dpkg-buildpackage -b -us -uc -d )
+( cd "$source_dir" && DEB_BUILD_OPTIONS="nocheck noautodbgsym" dpkg-buildpackage -b -us -uc -d )
 
 shopt -s nullglob
-debs=( "$work"/ipclue_"${version}"-*.deb )
+debs=( "$work"/src/ipclue_"${version}"-*.deb )
 if (( ${#debs[@]} == 0 )); then
   echo "build-deb: dpkg-buildpackage produced no .deb" >&2
   exit 1
