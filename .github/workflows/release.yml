@@ -15,7 +15,7 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Validate release tag and extract notes
         id: meta
         env:
@@ -35,7 +35,7 @@ jobs:
           python3 scripts/extract_changelog.py "$TAG" > release-notes.md
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "prepared release-notes.md ($(wc -l < release-notes.md) lines)"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ipclue-release-notes
           path: release-notes.md
@@ -45,8 +45,8 @@ jobs:
     needs: validate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: rustfmt, clippy
       - name: Install jq >= 1.8.2 and dbus-run-session
@@ -91,7 +91,7 @@ jobs:
           tar -C dist -czf "dist/${archive}" "${name}"
           (cd dist && sha256sum "${archive}" > "${archive}.sha256")
           ls -lh dist/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ipclue-tarball
           path: dist/ipclue-*-x86_64-linux.tar.gz*
@@ -101,7 +101,7 @@ jobs:
     needs: validate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build Arch package
         env:
           VERSION: ${{ needs.validate.outputs.version }}
@@ -121,7 +121,7 @@ jobs:
             tar -C /tmp/out -cf - .
           ' | tar -C dist -xf -
           ls -lh dist/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ipclue-arch
           path: dist/*.pkg.tar.zst
@@ -131,8 +131,8 @@ jobs:
     needs: validate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
       - name: Install Debian build tools
         run: |
           sudo apt-get update
@@ -144,7 +144,7 @@ jobs:
           set -euo pipefail
           packaging/scripts/build-deb.sh "$VERSION" dist
           ls -lh dist/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ipclue-deb
           path: dist/*.deb
@@ -154,7 +154,7 @@ jobs:
     needs: validate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build RPM package
         env:
           VERSION: ${{ needs.validate.outputs.version }}
@@ -173,7 +173,7 @@ jobs:
             tar -C /tmp/out -cf - .
           ' | tar -C dist -xf -
           ls -lh dist/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ipclue-rpm
           path: dist/*.rpm
@@ -183,8 +183,8 @@ jobs:
     needs: validate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -205,23 +205,23 @@ jobs:
       - package-nix
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ipclue-release-notes
           path: .
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ipclue-tarball
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ipclue-arch
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ipclue-deb
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ipclue-rpm
           path: dist
@@ -234,7 +234,7 @@ jobs:
           done
           ls -lh dist/
       - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           body_path: release-notes.md
           files: |
