@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-26
+
+### Added
+
+- 新增 Arch、Debian、RPM 与 Nix 发行版打包配方和构建脚本；Release 工作流自动构建并上传 `.pkg.tar.zst`、`.deb`、`.rpm` 及校验和。
+
 ## [0.3.4] - 2026-12-26
 
 ### Fixed
@@ -74,7 +80,8 @@
 - provider 与 D-Bus 集成测试。
 - GPL-3.0-or-later 许可证与 GitHub Actions CI/发布工作流。
 
-[Unreleased]: https://github.com/lingdiansr/ipclue/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/lingdiansr/ipclue/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/lingdiansr/ipclue/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/lingdiansr/ipclue/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/lingdiansr/ipclue/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/lingdiansr/ipclue/compare/v0.3.1...v0.3.2
